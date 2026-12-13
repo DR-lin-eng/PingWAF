@@ -1667,6 +1667,10 @@
       "matchModeRegex": "正则",
       "regexCaptureHint": "支持 $1、${name} 引用查找表达式中的捕获组。",
       "greedy": "贪婪模式",
+      "redirectStatus": "跳转状态码",
+      "preserveQuery": "保留查询参数",
+      "redirectRegex": "正则源路径",
+      "redirectHint": "目标地址支持 $1 捕获组及 ${host} / ${path} 变量。外部跳转仅管理员可配置。",
       "namePlaceholder": "添加 CORS 头",
       "nameRequired": "请填写名称。",
       "operationsRequired": "请至少添加一个操作。",
@@ -1679,7 +1683,9 @@
         "replacementValue": "替换内容",
         "paramName": "参数名",
         "paramValue": "参数值",
-        "searchValue": "查找文本"
+        "searchValue": "查找文本",
+        "redirectPattern": "^/old/(.*)$",
+        "redirectTarget": "https://new.example.com/$1"
       },
       "ruleCreated": "重写规则已创建",
       "ruleUpdated": "重写规则已更新",
@@ -3684,6 +3690,7 @@
     "regex_replace_path": "正则替换路径",
     "set_query_param": "设置查询参数",
     "remove_query_param": "移除查询参数",
+      "redirect": "跳转（301/302/307/308）",
     "replace_body": "替换正文"
   },
   "components": {

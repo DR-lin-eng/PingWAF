@@ -77,7 +77,7 @@ const operationTypesForDirection = (
   direction: string,
 ): RewriteOperationType[] =>
   direction === 'response'
-    ? REWRITE_OPERATION_TYPES
+    ? REWRITE_OPERATION_TYPES.filter((ty) => ty !== 'redirect')
     : REWRITE_OPERATION_TYPES.filter((ty) => ty !== 'replace_body')
 
 const emptyForm = (): FormState => ({
@@ -131,6 +131,8 @@ function operationFields(type: string): { name?: string; value?: string } {
       return { name: 'paramName' }
     case 'replace_body':
       return { name: 'searchValue', value: 'replacementValue' }
+    case 'redirect':
+      return { name: 'redirectPattern', value: 'redirectTarget' }
     default:
       return { name: 'headerName', value: 'headerValue' }
   }
@@ -284,10 +286,17 @@ export function RewritePage() {
         type: o.type,
         name: o.name?.trim() || undefined,
         value: o.value ?? undefined,
-        // replace_body-specific knobs; backend defaults are is_regex=false,
-        // greedy=true, so only send them for that operation type.
-        ...(o.type === 'replace_body'
-          ? { is_regex: o.is_regex ?? false, greedy: o.greedy ?? true }
+        // Operation-specific knobs. Backend defaults are is_regex=false,
+        // greedy=true, status_code=302, preserve_query=false.
+        ...(o.type === 'replace_body' || o.type === 'redirect'
+          ? { is_regex: o.is_regex ?? false }
+          : {}),
+        ...(o.type === 'replace_body' ? { greedy: o.greedy ?? true } : {}),
+        ...(o.type === 'redirect'
+          ? {
+              status_code: o.status_code ?? 302,
+              preserve_query: o.preserve_query ?? false,
+            }
           : {}),
       })),
       priority: Number.isFinite(form.priority) ? form.priority : 0,
@@ -742,7 +751,7 @@ export function RewritePage() {
                       </div>
                     </div>
                     <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      {fields.name && (
+                      {fields.name && (op.type !== 'redirect' || (op.is_regex ?? false)) && (
                         <Input
                           className="h-8 text-xs"
                           value={op.name ?? ''}
@@ -788,6 +797,45 @@ export function RewritePage() {
                             onCheckedChange={(greedy) => setOperation(i, { greedy })}
                           />
                         </div>
+                      </div>
+                    )}
+                    {op.type === 'redirect' && (
+                      <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <Select
+                          className="h-8 text-xs"
+                          label={t('pages.rewrite.redirectStatus')}
+                          value={String(op.status_code ?? 302)}
+                          options={[
+                            { value: '301', label: '301 Moved Permanently' },
+                            { value: '302', label: '302 Found' },
+                            { value: '307', label: '307 Temporary Redirect' },
+                            { value: '308', label: '308 Permanent Redirect' },
+                          ]}
+                          onChange={(e) =>
+                            setOperation(i, { status_code: Number(e.target.value) })
+                          }
+                        />
+                        <div className="flex flex-col gap-1 pb-1">
+                          <Switch
+                            size="sm"
+                            checked={op.preserve_query ?? false}
+                            label={t('pages.rewrite.preserveQuery')}
+                            onCheckedChange={(preserve_query) =>
+                              setOperation(i, { preserve_query })
+                            }
+                          />
+                          <Switch
+                            size="sm"
+                            checked={op.is_regex ?? false}
+                            label={t('pages.rewrite.redirectRegex')}
+                            onCheckedChange={(is_regex) =>
+                              setOperation(i, { is_regex })
+                            }
+                          />
+                        </div>
+                        <p className="text-xs text-fg-subtle sm:col-span-2">
+                          {t('pages.rewrite.redirectHint')}
+                        </p>
                       </div>
                     )}
                   </div>

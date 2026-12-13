@@ -5041,6 +5041,27 @@ a **request** rule is also refused with `400` (body replacement only applies to
 the response), including when a PUT switches a rule's direction without
 replacing its operations.
 
+A `redirect` operation is request-only. Its fields are:
+
+```json
+{
+  "type": "redirect",
+  "status_code": 301,
+  "value": "https://new.example.com/$1",
+  "name": "^/old/(.*)$",
+  "is_regex": true,
+  "preserve_query": true
+}
+```
+
+`status_code` is 301, 302, 307 or 308 (default 302). `value` must be an absolute
+`http(s)` URL or an absolute path; `//host` and CR/LF are refused. When
+`is_regex` is true, `name` is a regex over the request path and `$1` /
+`${name}` captures are expanded in `value`; `${host}` and `${path}` are also
+interpolated. The redirect is evaluated in the request phase after the WAF and
+never contacts the origin. A destination equal to the current URL is skipped.
+`preserve_query` appends the original query when the destination has none.
+
 ### PUT /sites/{site_id}/rewrite-rules/{rule_id}
 
 Update a rewrite rule; omitted fields keep their value. Validation is the same

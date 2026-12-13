@@ -993,7 +993,11 @@ run during the request phase; response rules run during the response phase and
 can additionally match on `http.response.status`. The condition builder offers
 only fields valid for the chosen direction, and switching the direction clears
 conditions and operations that are not valid for it — the console tells you
-with a toast. `replace_body` is offered for response rules only.
+with a toast. `replace_body` is offered for response rules only; `redirect` is offered for
+request rules only. Rules are stored per site, so different sites already have
+independent rule sets. Within one site that serves multiple alternate domains,
+add a condition such as `http.host eq "old.example.com"` to scope a rule to one
+hostname.
 
 Operations (the console's types):
 
@@ -1004,6 +1008,7 @@ Operations (the console's types):
 | Regex replace path | request | Rewrite the path via a regex (`$1` / `${name}` capture groups in the replacement); **every match** is replaced |
 | Set / remove query param | request | Set or remove a query-string parameter |
 | Replace body | response | Replace text inside the response body (see below) |
+| Redirect | request | Answer with 301/302/307/308 and a `Location` header without contacting the origin |
 
 **Replace body** options:
 
@@ -1020,6 +1025,17 @@ Examples:
 - Remove `Server` header from responses: remove header `Server`
 - Drop a tracking parameter: remove query param `utm_source`
 - Swap a brand string in HTML responses: replace body, literal, `Acme Corp` → `PingWAF`
+- Move one page: redirect, status 301, destination `/new-page`
+- Move a whole path with captures: redirect, status 301, regex source `^/old/(.*)$`, destination `https://new.example.com/$1`, preserve query on
+- Scope a redirect to one hostname: condition `http.host eq "old.example.com"`
+
+Redirect operations run after the WAF, challenge and access-control layers and
+before OIDC/cache/upstream; a matched redirect never reaches the origin. The
+destination must be an absolute `http(s)` URL or a path starting with `/`;
+`$1` capture groups and `${host}` / `${path}` interpolation are supported, and
+the original query can be preserved. A redirect whose destination equals the
+current URL is skipped to avoid a trivial self-loop. External destinations are
+an intentional open redirect and are administrator-only.
 
 ### Response Body Replacement
 

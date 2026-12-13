@@ -1085,6 +1085,11 @@ message RewriteOperation {
   // `replace_body` only: true = replace every match (default), false =
   // replace only the first occurrence. Unset = replace all (old behaviour).
   optional bool greedy = 5;
+  // `redirect` only: 301/302/307/308. Unset = 302.
+  optional uint32 status_code = 6;
+  // `redirect` only: append the original query string when the destination
+  // does not already carry one.
+  optional bool preserve_query = 7;
 }
 
 message CustomErrorPage {

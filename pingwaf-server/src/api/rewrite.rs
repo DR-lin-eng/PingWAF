@@ -66,7 +66,7 @@ fn default_operations() -> serde_json::Value {
 /// they are deliberately unpublished — a rule of that kind fabricates whole
 /// response bodies or status codes — so the API refuses them until they are
 /// designed end to end instead of letting them silently take effect.
-const OPERATION_TYPES: [&str; 8] = [
+const OPERATION_TYPES: [&str; 9] = [
     "set_header",
     "add_header",
     "remove_header",
@@ -75,6 +75,7 @@ const OPERATION_TYPES: [&str; 8] = [
     "set_query_param",
     "remove_query_param",
     "replace_body",
+    "redirect",
 ];
 
 /// Largest accepted `replace_body` search pattern, in bytes. Matches the
@@ -108,6 +109,51 @@ fn validate_operations(
             return Err(ApiError::BadRequest(format!(
                 "unknown operation type '{op_type}'"
             )));
+        }
+        if op_type == "redirect" {
+            if direction != "request" {
+                return Err(ApiError::BadRequest(
+                    "redirect operations are only valid on request rules"
+                        .to_string(),
+                ));
+            }
+            let status = obj
+                .get("status_code")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(302);
+            if !matches!(status, 301 | 302 | 307 | 308) {
+                return Err(ApiError::BadRequest(
+                    "redirect status_code must be 301, 302, 307 or 308"
+                        .to_string(),
+                ));
+            }
+            let target = obj
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            validate_redirect_target(target)?;
+            if obj
+                .get("is_regex")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                let pattern = obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                if pattern.is_empty() {
+                    return Err(ApiError::BadRequest(
+                        "redirect regex mode requires a source pattern"
+                            .to_string(),
+                    ));
+                }
+                regex::Regex::new(pattern).map_err(|err| {
+                    ApiError::BadRequest(format!(
+                        "redirect source pattern is not a valid regular expression: {err}"
+                    ))
+                })?;
+            }
+            continue;
         }
         // Body replacement is applied to the buffered response body only, so
         // a `replace_body` operation on a request rule would silently do
@@ -154,6 +200,44 @@ fn validate_operations(
                 ))
             })?;
         }
+    }
+    Ok(())
+}
+
+/// A redirect target is either an absolute http(s) URL or an absolute path.
+/// Protocol-relative URLs are rejected so a typo cannot silently inherit the
+/// request scheme, and CR/LF is rejected before it can reach a header.
+fn validate_redirect_target(target: &str) -> Result<(), ApiError> {
+    let target = target.trim();
+    if target.is_empty() || target.len() > 2048 {
+        return Err(ApiError::BadRequest(
+            "redirect destination must be 1-2048 bytes".to_string(),
+        ));
+    }
+    if target.contains('\r') || target.contains('\n') {
+        return Err(ApiError::BadRequest(
+            "redirect destination must not contain CR or LF".to_string(),
+        ));
+    }
+    if target.starts_with('/') {
+        if target.starts_with("//") {
+            return Err(ApiError::BadRequest(
+                "redirect destination must not be protocol-relative"
+                    .to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    let parsed = url::Url::parse(target).map_err(|_| {
+        ApiError::BadRequest(
+            "redirect destination must be an absolute http(s) URL or a path starting with /"
+                .to_string(),
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ApiError::BadRequest(
+            "redirect destination must use http or https".to_string(),
+        ));
     }
     Ok(())
 }
@@ -391,7 +475,11 @@ mod tests {
     #[test]
     fn known_types_pass_and_unpublished_types_are_refused() {
         for op_type in OPERATION_TYPES {
-            let ops = json!([{ "type": op_type, "name": "x", "value": "y" }]);
+            let ops = if op_type == "redirect" {
+                json!([{ "type": op_type, "value": "/new", "status_code": 301 }])
+            } else {
+                json!([{ "type": op_type, "name": "x", "value": "y" }])
+            };
             let direction = if op_type == "replace_body" {
                 "response"
             } else {
@@ -411,6 +499,40 @@ mod tests {
                 "{op_type}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn redirect_target_and_status_are_validated() {
+        let ok = json!([{
+            "type": "redirect",
+            "value": "https://new.example.com/$1",
+            "name": "^/old/(.*)$",
+            "status_code": 301,
+            "is_regex": true,
+            "preserve_query": true
+        }]);
+        assert!(validate_operations(&ok, "request").is_ok());
+
+        for bad in [
+            json!([{ "type": "redirect", "value": "", "status_code": 301 }]),
+            json!([{ "type": "redirect", "value": "/new", "status_code": 303 }]),
+            json!([{ "type": "redirect", "value": "javascript:alert(1)" }]),
+            json!([{ "type": "redirect", "value": "//evil.example" }]),
+            json!([{ "type": "redirect", "value": "/new\r\nX: y" }]),
+            json!([{
+                "type": "redirect",
+                "value": "/new",
+                "name": "(",
+                "is_regex": true
+            }]),
+        ] {
+            assert!(
+                validate_operations(&bad, "request").is_err(),
+                "must reject {bad}"
+            );
+        }
+        let response_rule = json!([{ "type": "redirect", "value": "/new", "status_code": 301 }]);
+        assert!(validate_operations(&response_rule, "response").is_err());
     }
 
     #[test]

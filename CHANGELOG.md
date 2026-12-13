@@ -10,6 +10,16 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+## [Unreleased]
+
+### Added
+
+- **HTTP redirect rewrite operation.** Request rules can answer with
+  301/302/307/308 and a `Location` header without contacting the origin.
+  Supports absolute or relative destinations, regex capture groups, query
+  preservation and host-scoped conditions. Redirects run after the WAF and
+  before OIDC/cache/upstream.
+
 ## [PingWAF 0.33.36] — 2026-12-11
 
 ### Security

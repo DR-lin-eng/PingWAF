@@ -46,9 +46,9 @@ use http::header::HeaderName;
 use http::{HeaderValue, StatusCode};
 use pingap_config::PluginConf;
 use pingap_core::{
-    Ctx, HTTP_HEADER_TRANSFER_CHUNKED, ModifyResponseBody, Plugin, PluginStep,
-    RequestPluginResult, ResponseBodyPluginResult, ResponsePluginResult,
-    ensure_client_ip, get_host,
+    Ctx, HTTP_HEADER_TRANSFER_CHUNKED, HttpResponse, ModifyResponseBody,
+    Plugin, PluginStep, RequestPluginResult, ResponseBodyPluginResult,
+    ResponsePluginResult, ensure_client_ip, get_host,
 };
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -145,6 +145,16 @@ pub enum RewriteOperation {
     SetStatusCode {
         code: u16,
     },
+    /// Request-phase redirect: answer immediately with a Location header
+    /// instead of forwarding to the origin. `pattern` (when present) is a
+    /// regex over the request path; `destination` may use `$1` captures and
+    /// the `${host}` / `${path}` interpolation variables.
+    Redirect {
+        status: u16,
+        destination: String,
+        pattern: Option<String>,
+        preserve_query: bool,
+    },
 }
 
 /// A single rewrite rule: an optional condition plus ordered operations.
@@ -166,14 +176,40 @@ pub struct RewriteRule {
 /// An operation with header names and regexes pre-parsed/pre-compiled.
 #[derive(Debug, Clone)]
 enum CompiledOperation {
-    SetHeader { name: HeaderName, value: String },
-    AddHeader { name: HeaderName, value: String },
-    RemoveHeader { name: HeaderName },
-    SetPath { value: String },
-    RegexReplacePath { regex: Regex, replacement: String },
-    SetQueryParam { name: String, value: String },
-    RemoveQueryParam { name: String },
-    SetStatusCode { code: StatusCode },
+    SetHeader {
+        name: HeaderName,
+        value: String,
+    },
+    AddHeader {
+        name: HeaderName,
+        value: String,
+    },
+    RemoveHeader {
+        name: HeaderName,
+    },
+    SetPath {
+        value: String,
+    },
+    RegexReplacePath {
+        regex: Regex,
+        replacement: String,
+    },
+    SetQueryParam {
+        name: String,
+        value: String,
+    },
+    RemoveQueryParam {
+        name: String,
+    },
+    SetStatusCode {
+        code: StatusCode,
+    },
+    Redirect {
+        status: StatusCode,
+        destination: String,
+        pattern: Option<Regex>,
+        preserve_query: bool,
+    },
 }
 
 /// A body-only operation, applied during the response-body phase.
@@ -1061,6 +1097,21 @@ enum OpSpec {
     SetStatusCode {
         code: u16,
     },
+    Redirect {
+        #[serde(default)]
+        name: String,
+        value: String,
+        #[serde(default = "default_redirect_status")]
+        status_code: u16,
+        #[serde(default)]
+        preserve_query: bool,
+        #[serde(default)]
+        is_regex: bool,
+    },
+}
+
+fn default_redirect_status() -> u16 {
+    302
 }
 
 impl RuleSpec {
@@ -1117,6 +1168,19 @@ impl RuleSpec {
                 },
                 OpSpec::SetStatusCode { code } => {
                     RewriteOperation::SetStatusCode { code }
+                },
+                OpSpec::Redirect {
+                    name,
+                    value,
+                    status_code,
+                    preserve_query,
+                    is_regex,
+                } => RewriteOperation::Redirect {
+                    status: status_code,
+                    destination: value,
+                    pattern: (is_regex && !name.trim().is_empty())
+                        .then_some(name),
+                    preserve_query,
                 },
             })
             .collect();
@@ -1227,6 +1291,37 @@ fn compile_rule(rule: &RewriteRule) -> Result<CompiledRewriteRule> {
                     content: content.clone(),
                 });
             },
+            RewriteOperation::Redirect {
+                status,
+                destination,
+                pattern,
+                preserve_query,
+            } => {
+                if !matches!(status, 301 | 302 | 307 | 308) {
+                    return Err(invalid(format!(
+                        "redirect status must be 301, 302, 307 or 308 (got {status})"
+                    )));
+                }
+                let code = StatusCode::from_u16(*status).map_err(|e| {
+                    invalid(format!("invalid redirect status {status}: {e}"))
+                })?;
+                let pattern = match pattern {
+                    Some(pattern) => {
+                        Some(Regex::new(pattern).map_err(|e| {
+                            invalid(format!(
+                                "invalid redirect pattern '{pattern}': {e}"
+                            ))
+                        })?)
+                    },
+                    None => None,
+                };
+                operations.push(CompiledOperation::Redirect {
+                    status: code,
+                    destination: destination.clone(),
+                    pattern,
+                    preserve_query: *preserve_query,
+                });
+            },
         }
     }
     Ok(CompiledRewriteRule {
@@ -1319,6 +1414,16 @@ fn convert_operation(op: &CacheRewriteOperation) -> Option<RewriteOperation> {
             replacement: op.value.clone(),
             is_regex: op.is_regex.unwrap_or(false),
             greedy: op.greedy.unwrap_or(true),
+        },
+        "redirect" => RewriteOperation::Redirect {
+            status: op.status_code.unwrap_or(302),
+            destination: op.value.clone(),
+            pattern: op
+                .is_regex
+                .unwrap_or(false)
+                .then(|| op.name.clone())
+                .filter(|pattern| !pattern.trim().is_empty()),
+            preserve_query: op.preserve_query.unwrap_or(false),
         },
         other => {
             debug!(op_type = other, "unsupported rewrite operation type");
@@ -1531,8 +1636,10 @@ impl RewritePlugin {
                 | CompiledOperation::RemoveQueryParam { .. } => {
                     query_ops.push(op);
                 },
-                // Status code is a response-only operation.
-                CompiledOperation::SetStatusCode { .. } => {},
+                // Status code is a response-only operation; redirect is
+                // handled before ordinary operations in `handle_request`.
+                CompiledOperation::SetStatusCode { .. }
+                | CompiledOperation::Redirect { .. } => {},
             }
         }
 
@@ -1564,6 +1671,91 @@ impl RewritePlugin {
             }
         }
         changed
+    }
+
+    /// Build the early response for the first matching redirect operation.
+    /// Returns `None` when the rule has no redirect, when its regex does not
+    /// match, or when the target would redirect to the current URL (the
+    /// cheapest loop guard available at this layer).
+    fn redirect_response(
+        rule: &CompiledRewriteRule,
+        session: &Session,
+        vars: &InterpVars,
+        tls: bool,
+    ) -> Option<HttpResponse> {
+        for op in &rule.operations {
+            let CompiledOperation::Redirect {
+                status,
+                destination,
+                pattern,
+                preserve_query,
+            } = op
+            else {
+                continue;
+            };
+            let req = session.req_header();
+            let path = req.uri.path();
+            let target = match pattern {
+                Some(regex) => {
+                    let Some(captures) = regex.captures(path) else {
+                        continue;
+                    };
+                    let mut expanded = String::new();
+                    captures.expand(destination, &mut expanded);
+                    expanded
+                },
+                None => destination.clone(),
+            };
+            let target = interpolate(&target, vars).to_string();
+            if target.is_empty()
+                || target.contains('\r')
+                || target.contains('\n')
+            {
+                return None;
+            }
+            let query = req.uri.query().unwrap_or_default();
+            let target = if *preserve_query && !query.is_empty() {
+                append_query(&target, query)
+            } else {
+                target
+            };
+            let path_and_query = req
+                .uri
+                .path_and_query()
+                .map(|value| value.as_str())
+                .unwrap_or(path);
+            let current = format!(
+                "{}://{}{}",
+                if tls { "https" } else { "http" },
+                vars.host,
+                path_and_query
+            );
+            if target == current || target == path_and_query {
+                return None;
+            }
+            let location = HeaderValue::from_str(&target).ok()?;
+            return Some(
+                HttpResponse::builder(*status)
+                    .header((http::header::LOCATION, location))
+                    .finish(),
+            );
+        }
+        None
+    }
+}
+
+/// Append the original query to a redirect target, preserving a fragment.
+fn append_query(target: &str, query: &str) -> String {
+    let (base, fragment) = match target.split_once('#') {
+        Some((base, fragment)) => (base, format!("#{fragment}")),
+        None => (target, String::new()),
+    };
+    if base.contains('?') {
+        format!("{base}&{query}{fragment}")
+    } else if base.ends_with('?') {
+        format!("{base}{query}{fragment}")
+    } else {
+        format!("{base}?{query}{fragment}")
     }
 }
 
@@ -1665,6 +1857,14 @@ impl Plugin for RewritePlugin {
             };
             if matched {
                 debug!(rule = %rule.id, name = %rule.name, "rewrite request rule matched");
+                if let Some(response) = Self::redirect_response(
+                    rule,
+                    session,
+                    &vars,
+                    ctx.conn.tls_version.is_some(),
+                ) {
+                    return Ok(RequestPluginResult::Respond(response));
+                }
                 if Self::apply_request_ops(rule, session, &vars) {
                     modified = true;
                 }
@@ -2146,6 +2346,8 @@ rules = '[{"id":"zeros","direction":"request","operations":[{"type":"regex_repla
                         value: "/$1".to_string(),
                         is_regex: None,
                         greedy: None,
+                        status_code: None,
+                        preserve_query: None,
                     },
                 ])]))
                 .unwrap();
@@ -2180,6 +2382,60 @@ rules = '[{"id":"zeros","direction":"request","operations":[{"type":"regex_repla
             assert_eq!("/users", s.req_header().uri.path());
         }
 
+        /// A redirect rule answers immediately with a Location header and
+        /// never reaches the origin. The regex captures feed `$1`, and the
+        /// original query is preserved when requested.
+        #[tokio::test]
+        async fn agent_redirect_returns_location_without_upstream() {
+            let (_guard, agent, _dir) = install_test_agent().await;
+            agent
+                .rule_cache
+                .update_from_site_config(&site_config(vec![rule(vec![
+                    proto::RewriteOperation {
+                        r#type: "redirect".to_string(),
+                        name: "^/old/(.*)$".to_string(),
+                        value: "https://new.example.com/$1".to_string(),
+                        is_regex: Some(true),
+                        greedy: None,
+                        status_code: Some(301),
+                        preserve_query: Some(true),
+                    },
+                ])]))
+                .unwrap();
+            let plugin = RewritePlugin::new(
+                &toml::from_str::<PluginConf>(r###"category = "rewrite""###)
+                    .unwrap(),
+            )
+            .unwrap();
+
+            let mut s = session("GET", "/old/page?x=1", "example.com").await;
+            let result = plugin
+                .handle_request(
+                    PluginStep::Request,
+                    &mut s,
+                    &mut Ctx::default(),
+                )
+                .await
+                .unwrap();
+            let RequestPluginResult::Respond(response) = result else {
+                panic!("redirect must answer directly, got {result:?}");
+            };
+            assert_eq!(response.status, StatusCode::MOVED_PERMANENTLY);
+            let location = response
+                .headers
+                .as_ref()
+                .and_then(|headers| {
+                    headers
+                        .iter()
+                        .find(|(name, _)| name == http::header::LOCATION)
+                })
+                .map(|(_, value)| value.to_str().unwrap().to_string());
+            assert_eq!(
+                location.as_deref(),
+                Some("https://new.example.com/page?x=1")
+            );
+        }
+
         /// The console dialect (`not_contains`, `http.user_agent`) compiles and
         /// evaluates; a rule whose condition parses keeps working.
         #[tokio::test]
@@ -2192,6 +2448,8 @@ rules = '[{"id":"zeros","direction":"request","operations":[{"type":"regex_repla
                     value: "1".to_string(),
                     is_regex: None,
                     greedy: None,
+                    status_code: None,
+                    preserve_query: None,
                 }])]);
             config.sites[0].rules.as_mut().unwrap().rewrite_rules[0]
                 .match_expression =
