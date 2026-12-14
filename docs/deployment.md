@@ -440,6 +440,20 @@ and therefore no file key:
 | `PINGWAF_PASSKEY_TRUST_FORWARDED_PROTO` | `false` | Believe `X-Forwarded-Proto` when deriving the origin |
 | `PINGWAF_MALLOC_PURGE_DELAY_MS` | derived from memory ceiling | Allocator purge delay in **milliseconds** (mimalloc `mi_option_purge_delay`). Overrides the automatic bucketing (<1 GB → 0, 1-4 GB → 250, 4-16 GB → 500, >16 GB → 1000); `-1` disables purging. The standard `MIMALLOC_PURGE_DELAY` is honoured as a fallback |
 
+
+For Docker Compose, set it in `.env` and keep the
+`PINGWAF_PUBLIC_URL=${PINGWAF_PUBLIC_URL:-}` entry in the service environment
+(the repository compose file already declares it). The value must be the
+browser-facing origin only — scheme, host and optional port, with no path or
+trailing slash. For a console reached at `https://waf.example.com`, set:
+
+```dotenv
+PINGWAF_PUBLIC_URL=https://waf.example.com
+```
+
+Then recreate the container. The console OIDC provider dialog shows the
+resulting callback URL; register that exact URL at the identity provider.
+
 > **Passkeys need a secure context.** WebAuthn only works over HTTPS under a
 > hostname (or `localhost`), never plain `http://` or a bare IP. Behind a
 > TLS-terminating proxy set `PINGWAF_PASSKEY_ORIGIN` to the public origin, and

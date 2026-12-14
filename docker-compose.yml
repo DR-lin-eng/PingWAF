@@ -103,6 +103,14 @@ services:
       # it: PINGWAF_TLS_SANS=waf.example.com
       - PINGWAF_TLS_ENABLED=${TLS_ENABLED:-true}
       - PINGWAF_TLS_SANS=${PINGWAF_TLS_SANS:-}
+      # Console OIDC callback origin. This must be passed explicitly: compose
+      # only forwards the variables a service declares, so a value in .env
+      # alone would never reach the process. Example:
+      #   PINGWAF_PUBLIC_URL=https://waf.example.com
+      - PINGWAF_PUBLIC_URL=${PINGWAF_PUBLIC_URL:-}
+      # Legacy fallback used by Passkey and console OIDC when PUBLIC_URL is
+      # unset. Prefer PINGWAF_PUBLIC_URL for new deployments.
+      - PINGWAF_PASSKEY_ORIGIN=${PINGWAF_PASSKEY_ORIGIN:-}
       - PINGWAF_HEARTBEAT_INTERVAL=${HEARTBEAT_INTERVAL:-15}
       # Tunnel listener. Empty = off. Set PINGWAF_TUNNEL_ADDR=0.0.0.0:9443 in
       # .env to serve tunnels from this node, then set the node's "Tunnel
