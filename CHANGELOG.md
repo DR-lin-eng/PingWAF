@@ -10,6 +10,8 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+## [PingWAF 0.33.38] — 2026-12-15
+
 ### Changed
 
 - **Agent site delivery is bound to the agent, not to the site creator.**
