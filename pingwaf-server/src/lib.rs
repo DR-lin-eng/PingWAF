@@ -607,68 +607,182 @@ async fn resolve_jwt_secret(
     Ok(())
 }
 
-/// Seeds the default administrator account if the users table is empty.
+/// Seeds the default administrator account if no console account exists yet,
+/// then ensures the hidden system principal and reassigns machine keys to it.
 async fn seed_admin(
     db: &sea_orm::DatabaseConnection,
     config: &ServerConfig,
 ) -> anyhow::Result<()> {
     use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
 
-    let count = user::Entity::find().count(db).await?;
+    let count = user::Entity::find()
+        .filter(user::Column::Role.ne(role::SYSTEM))
+        .count(db)
+        .await?;
     if count > 0 {
-        tracing::debug!(users = count, "users already exist, skipping seed");
-        return Ok(());
+        tracing::debug!(
+            users = count,
+            "console users already exist, skipping admin seed"
+        );
+    } else {
+        // Check if the configured admin already exists (idempotent restart).
+        let existing = user::Entity::find()
+            .filter(user::Column::Email.eq(&config.default_admin_email))
+            .filter(user::Column::Role.ne(role::SYSTEM))
+            .one(db)
+            .await?;
+        if existing.is_none() {
+            let password_hash = auth::hash_password(
+                &config.default_admin_password,
+            )
+            .map_err(|err| {
+                anyhow::anyhow!("failed to hash admin password: {err}")
+            })?;
+
+            let now = chrono::Utc::now();
+            let admin = user::ActiveModel {
+                id: sea_orm::Set(uuid::Uuid::new_v4()),
+                email: sea_orm::Set(config.default_admin_email.clone()),
+                password_hash: sea_orm::Set(password_hash),
+                auth_source: sea_orm::Set(
+                    crate::models::auth_source::LOCAL.to_string(),
+                ),
+                break_glass: sea_orm::Set(false),
+                name: sea_orm::Set(Some("Administrator".to_string())),
+                role: sea_orm::Set(role::ADMIN.to_string()),
+                disabled: sea_orm::Set(false),
+                // The default password ships in the repository: force a change on
+                // first login.
+                must_change_password: sea_orm::Set(true),
+                token_version: sea_orm::Set(0),
+                created_at: sea_orm::Set(now),
+                updated_at: sea_orm::Set(now),
+            };
+
+            use sea_orm::ActiveModelTrait;
+            admin.insert(db).await?;
+
+            if config.default_admin_password == config::DEFAULT_ADMIN_PASSWORD {
+                tracing::warn!(
+                    email = %config.default_admin_email,
+                    "default administrator credentials are active; the dashboard \
+                     forces a password change at first login"
+                );
+            }
+
+            tracing::info!(
+                email = %config.default_admin_email,
+                "default administrator account created"
+            );
+        }
     }
 
-    // Check if the configured admin already exists (idempotent restart).
-    let existing = user::Entity::find()
-        .filter(user::Column::Email.eq(&config.default_admin_email))
+    seed_system_user(db).await?;
+    Ok(())
+}
+
+/// Returns the hidden service account that owns deployment-level machine
+/// credentials, creating it on first boot.
+///
+/// The account has role `system`: it authenticates API keys but cannot sign in
+/// to the console and is hidden from user management. Keeping bootstrap and
+/// enrollment keys under it means disabling or renaming an administrator can
+/// no longer strand the embedded agent or an enrolled edge.
+pub async fn seed_system_user(
+    db: &sea_orm::DatabaseConnection,
+) -> anyhow::Result<user::Model> {
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter};
+
+    use crate::models::auth_source;
+
+    if let Some(existing) = user::Entity::find()
+        .filter(user::Column::Role.eq(role::SYSTEM))
+        .one(db)
+        .await?
+    {
+        reassign_system_agent_keys(db, existing.id).await?;
+        return Ok(existing);
+    }
+
+    let mut email = "system@pingwaf.local".to_string();
+    let taken = user::Entity::find()
+        .filter(user::Column::Email.eq(email.clone()))
         .one(db)
         .await?;
-    if existing.is_some() {
-        return Ok(());
+    if taken.is_some() {
+        email =
+            format!("system+{}@pingwaf.local", uuid::Uuid::new_v4().simple());
     }
 
-    let password_hash = auth::hash_password(&config.default_admin_password)
-        .map_err(|err| {
-            anyhow::anyhow!("failed to hash admin password: {err}")
-        })?;
-
+    // The password is random and never surfaced: this account only exists to
+    // own machine credentials and is rejected by every console login path.
+    let password = crate::api::keys::generate_key();
+    let password_hash = auth::hash_password(&password).map_err(|err| {
+        anyhow::anyhow!("failed to hash system account password: {err}")
+    })?;
     let now = chrono::Utc::now();
-    let admin = user::ActiveModel {
+    let created = user::ActiveModel {
         id: sea_orm::Set(uuid::Uuid::new_v4()),
-        email: sea_orm::Set(config.default_admin_email.clone()),
+        email: sea_orm::Set(email.clone()),
         password_hash: sea_orm::Set(password_hash),
-        auth_source: sea_orm::Set(
-            crate::models::auth_source::LOCAL.to_string(),
-        ),
+        auth_source: sea_orm::Set(auth_source::LOCAL.to_string()),
         break_glass: sea_orm::Set(false),
-        name: sea_orm::Set(Some("Administrator".to_string())),
-        role: sea_orm::Set(role::ADMIN.to_string()),
+        name: sea_orm::Set(Some("System".to_string())),
+        role: sea_orm::Set(role::SYSTEM.to_string()),
         disabled: sea_orm::Set(false),
-        // The default password ships in the repository: force a change on
-        // first login.
         must_change_password: sea_orm::Set(true),
         token_version: sea_orm::Set(0),
         created_at: sea_orm::Set(now),
         updated_at: sea_orm::Set(now),
+    }
+    .insert(db)
+    .await?;
+    tracing::info!(
+        user_id = %created.id,
+        email = %email,
+        "system service account created for machine credentials"
+    );
+    reassign_system_agent_keys(db, created.id).await?;
+    Ok(created)
+}
+
+/// Moves the system-minted agent keys (all-in-one bootstrap and enrollment
+/// keys) to the system principal without rotating their hashes, so existing
+/// agent rows keep their identity.
+async fn reassign_system_agent_keys(
+    db: &sea_orm::DatabaseConnection,
+    system_user_id: uuid::Uuid,
+) -> anyhow::Result<()> {
+    use sea_orm::{
+        ActiveModelTrait, ColumnTrait, Condition, EntityTrait, QueryFilter, Set,
     };
 
-    use sea_orm::ActiveModelTrait;
-    admin.insert(db).await?;
+    use crate::api::keys::{AGENT_ENROLLMENT_PREFIX, BOOTSTRAP_KEY_NAME};
+    use crate::models::api_key;
 
-    if config.default_admin_password == config::DEFAULT_ADMIN_PASSWORD {
-        tracing::warn!(
-            email = %config.default_admin_email,
-            "default administrator credentials are active; the dashboard \
-             forces a password change at first login"
+    let keys = api_key::Entity::find()
+        .filter(
+            Condition::any()
+                .add(api_key::Column::Name.eq(BOOTSTRAP_KEY_NAME))
+                .add(
+                    api_key::Column::Name.starts_with(AGENT_ENROLLMENT_PREFIX),
+                ),
+        )
+        .all(db)
+        .await?;
+    for row in keys {
+        if row.user_id == system_user_id {
+            continue;
+        }
+        let key_id = row.id;
+        let mut active: api_key::ActiveModel = row.into();
+        active.user_id = Set(system_user_id);
+        active.update(db).await?;
+        tracing::info!(
+            %key_id,
+            "reassigned system agent key to the system principal"
         );
     }
-
-    tracing::info!(
-        email = %config.default_admin_email,
-        "default administrator account created"
-    );
     Ok(())
 }
 
@@ -792,17 +906,11 @@ pub async fn seed_bootstrap_api_key(
 
     use crate::api::keys::generate_key;
     use crate::auth::password::{hash_password_with_cost, verify_password};
-    use crate::models::{api_key, user};
+    use crate::models::api_key;
 
     const KEY_HASH_COST: u32 = 10;
 
-    let admin = user::Entity::find()
-        .filter(user::Column::Role.eq("admin"))
-        .one(db)
-        .await?
-        .ok_or_else(|| {
-            anyhow::anyhow!("no admin user found for bootstrap key")
-        })?;
+    let system = seed_system_user(db).await?;
 
     let existing = api_key::Entity::find()
         .filter(api_key::Column::Name.eq(BOOTSTRAP_KEY_NAME))
@@ -835,7 +943,7 @@ pub async fn seed_bootstrap_api_key(
 
     let model = api_key::ActiveModel {
         id: sea_orm::Set(uuid::Uuid::new_v4()),
-        user_id: sea_orm::Set(admin.id),
+        user_id: sea_orm::Set(system.id),
         name: sea_orm::Set(BOOTSTRAP_KEY_NAME.to_string()),
         key_hash: sea_orm::Set(key_hash),
         key_prefix: sea_orm::Set(plaintext[..8].to_string()),

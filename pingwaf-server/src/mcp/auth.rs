@@ -153,6 +153,11 @@ fn key_principal(
     key: &api_key::Model,
     owner: &user::Model,
 ) -> Result<McpPrincipal, McpAuthError> {
+    if owner.role == role::SYSTEM {
+        return Err(McpAuthError::forbidden(
+            "system machine credentials cannot be used with MCP",
+        ));
+    }
     let has_read = key.permissions.iter().any(|p| p == permission::READ);
     let has_write = key.permissions.iter().any(|p| p == permission::WRITE);
     if !has_read && !has_write {

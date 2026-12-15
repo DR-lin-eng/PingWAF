@@ -36,8 +36,8 @@ pub mod agents {
         #[sea_orm(primary_key, auto_increment = false)]
         pub id: Uuid,
         pub site_id: Option<Uuid>,
-        /// `all` (legacy: every site owned by the API key) or `selected`
-        /// (only the rows in `agent_sites`; may be empty).
+        /// `all` (every site in the deployment; tag-targeted sites follow
+        /// tags) or `selected` (only the rows in `agent_sites`; may be empty).
         pub site_scope: String,
         /// Operator-assigned labels grouping this node into a cluster
         /// (`region:hk`, `role:edge`, …). A site whose `target_tags` intersect

@@ -41,9 +41,9 @@ pub const BOOTSTRAP_KEY_NAME: &str = "_all-in-one-bootstrap";
 pub const AGENT_ENROLLMENT_PREFIX: &str = "agent-enrollment-";
 
 /// True for keys the system mints on its own (bootstrap, agent enrollment).
-/// The UI shows these as "system" instead of a creator account, and guards
-/// their deletion: revoking them strands agent (re-)registration until a new
-/// key is minted.
+/// The UI shows these as "system" instead of a creator account. They are owned
+/// by the hidden system principal, so disabling the administrator who clicked
+/// "Add node" does not strand the agent.
 pub fn is_system_key(name: &str) -> bool {
     name == BOOTSTRAP_KEY_NAME || name.starts_with(AGENT_ENROLLMENT_PREFIX)
 }
@@ -134,16 +134,16 @@ async fn list(
     let total = paginator.num_items().await?;
     let rows = paginator.fetch_page(pagination.index()).await?;
 
-    // Batch-resolve owners for the creator column. System-minted keys keep
-    // `creator: None`: the attribution row is incidental (bootstrap lands on
-    // the first admin), and the UI labels them "system" instead.
+    // Batch-resolve owners for the creator column. Keys owned by the hidden
+    // system principal (bootstrap, enrollment) keep `creator: None` and are
+    // labelled "system"; the name check also covers legacy rows.
     let owner_ids: Vec<Uuid> = {
         let mut ids: Vec<Uuid> = rows.iter().map(|k| k.user_id).collect();
         ids.sort();
         ids.dedup();
         ids
     };
-    let owners: std::collections::HashMap<Uuid, String> =
+    let owners: std::collections::HashMap<Uuid, (String, String)> =
         if owner_ids.is_empty() {
             std::collections::HashMap::new()
         } else {
@@ -152,18 +152,20 @@ async fn list(
                 .all(&state.db)
                 .await?
                 .into_iter()
-                .map(|u| (u.id, u.email))
+                .map(|u| (u.id, (u.email, u.role)))
                 .collect()
         };
 
     let items: Vec<ApiKeyResponse> = rows
         .into_iter()
         .map(|model| {
-            let is_system = is_system_key(&model.name);
+            let owner = owners.get(&model.user_id);
+            let is_system = is_system_key(&model.name)
+                || owner.is_some_and(|(_, role)| role == role::SYSTEM);
             let creator = if is_system {
                 None
             } else {
-                owners.get(&model.user_id).cloned()
+                owner.map(|(email, _)| email.clone())
             };
             let mut body = ApiKeyResponse::from(model);
             body.creator = creator;
@@ -394,7 +396,7 @@ pub async fn authenticate_api_key(
                 "API key owner is disabled".to_string(),
             ));
         }
-        if !role::is_valid(&owner.role) {
+        if !role::is_principal(&owner.role) {
             return Err(ApiError::Unauthorized(
                 "API key owner has an unknown role".to_string(),
             ));

@@ -10,6 +10,26 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+### Changed
+
+- **Agent site delivery is bound to the agent, not to the site creator.**
+  `site_scope = "all"` now means every site in the deployment (a site with
+  `target_tags` still follows tag matching); `selected` assignments may name
+  any site and are no longer rejected when the site belongs to another console
+  user. `sites.user_id` remains the console RBAC boundary only. Administrators
+  should review agents on `all` before upgrading if they should not serve every
+  site; switch them to `selected` or tags first.
+- **Bootstrap and enrollment keys belong to a hidden system principal.**
+  The all-in-one embedded agent no longer depends on whichever administrator
+  happened to own the bootstrap key: existing system keys are reassigned
+  without rotating their hashes, and disabling that administrator no longer
+  breaks agent registration. The system account cannot sign in and is hidden
+  from user management.
+- Fixed the divergence between gRPC visibility and config-push visibility for
+  selected agents with tag-targeted sites, and made cache purge, agent
+  listing, tag counts and `/system/nodes` counts use the same visibility
+  predicate.
+
 ## [PingWAF 0.33.37] — 2026-12-14
 
 ### Added

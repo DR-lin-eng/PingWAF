@@ -819,13 +819,15 @@ pingwaf agent \
   --cache-dir /var/lib/pingwaf/cache
 ```
 
-> **Agent scope and certificate source.** Agent nodes are currently
-> **unbound**: an agent receives every site owned by the API key's owner, not
-> just one site. The control plane's own dashboard site (typically
-> `waf.<domain>` with upstream `127.0.0.1:9080`) is included too; on an edge
-> that loopback has no dashboard and the site returns 502. There is no
-> per-node site binding yet — use a dedicated control plane or remove sites an
-> edge must not run. For ACME, the control plane must be **0.32.40 or newer**
+> **Agent scope and certificate source.** An agent defaults to
+> `site_scope = "all"` and receives every site in the deployment; use the
+> agent's **Manage sites** dialog (`selected`) or a site's `target_tags` to
+> narrow the set. Delivery is bound to the agent, not to the site creator.
+> The control plane's own dashboard site (typically `waf.<domain>` with
+> upstream `127.0.0.1:9080`) is included in the default scope too; on an edge
+> that loopback has no dashboard and the site returns 502, so assign the edge
+> only the sites it should run. For ACME, the control plane must be
+> **0.32.40 or newer**
 > so the PEMs issued by its embedded data plane are synced into
 > `site_certificates` and pushed to agents. An older control plane sends
 > `acme_email` without a PEM, so each agent starts its own HTTP-01 order; the

@@ -29,8 +29,8 @@ use crate::api::state::AppState;
 use crate::auth::AuthUser;
 use crate::grpc::config::now_timestamp;
 use crate::models::{
-    agent, agent_sites, agent_status, api_key, control_plane_certificate,
-    host_sample, permission, site, tls_source,
+    agent, agent_sites, agent_status, control_plane_certificate, host_sample,
+    permission, site, tls_source,
 };
 
 /// `pingwaf.CommandType` values, spelled out so the control plane does not depend
@@ -72,7 +72,8 @@ pub struct AgentResponse {
     pub id: Uuid,
     pub site_id: Option<Uuid>,
     pub site_domain: Option<String>,
-    /// `all` (legacy: every site owned by the API key) or `selected`.
+    /// `all` (every site in the deployment, tag-targeted sites follow tags) or
+    /// `selected` (the sites in `site_ids` plus tag matches).
     pub site_scope: String,
     /// Whether this agent may run ACME issuance and receive DNS provider
     /// credentials. Consumer-only edges are false: they serve the PEM without
@@ -665,9 +666,8 @@ pub fn routes() -> Router<AppState> {
 /// likely to leak. `agent` covers registration, heartbeats and log shipping;
 /// anything more would hand the edge a control-plane credential. In particular
 /// `read` must not be added: `/mcp` accepts a `read` key as a console read
-/// grant, and the enrollment owner is always an administrator (see
-/// [`crate::mcp::auth`] for the scope narrowing that is the second line of
-/// defence).
+/// grant. The key is owned by the hidden system principal and MCP rejects
+/// system credentials; the permission set is still the first line of defence.
 fn enroll_key_permissions() -> Vec<String> {
     vec![permission::AGENT.to_string()]
 }
@@ -694,8 +694,14 @@ async fn enroll(
         ));
     }
 
+    // Machine credentials belong to the hidden system principal, not to the
+    // administrator who happened to click "Add node": disabling or renaming
+    // that account must not strand the enrolled edge.
+    let system = crate::seed_system_user(&state.db)
+        .await
+        .map_err(ApiError::internal)?;
     let (model, token) =
-        mint_key(&state, current.id, name, enroll_key_permissions(), None)
+        mint_key(&state, system.id, name, enroll_key_permissions(), None)
             .await?;
 
     // The operator may override the address (a reverse proxy, a different
@@ -864,7 +870,12 @@ async fn list(
     }
 
     let mut condition = Condition::all();
-    if !current.is_admin() {
+    // Which agents may the caller see? Administrators see the fleet; other
+    // accounts see the agents that serve at least one of their sites. A
+    // site filter narrows that to the agents serving that one site.
+    let visible_agent_ids: Option<Vec<Uuid>> = if current.is_admin() {
+        None
+    } else {
         let owned: Vec<Uuid> = site::Entity::find()
             .filter(site::Column::UserId.eq(current.id))
             .all(&state.db)
@@ -872,42 +883,36 @@ async fn list(
             .into_iter()
             .map(|row| row.id)
             .collect();
-        // Agents are visible to their owner, mirroring the config-push
-        // visibility (`agent_visible_site_ids`): a bound agent shows under the
-        // site it is bound to, and an unbound one — which serves every site of
-        // its API key's user — shows to that user as well.
-        let key_ids: Vec<Uuid> = api_key::Entity::find()
-            .filter(api_key::Column::UserId.eq(current.id))
-            .all(&state.db)
-            .await?
-            .into_iter()
-            .map(|key| key.id)
-            .collect();
-        condition = condition.add(
-            Condition::any()
-                .add(agent::Column::SiteId.is_in(owned))
-                .add(
-                    Condition::all()
-                        .add(agent::Column::SiteId.is_null())
-                        .add(agent::Column::ApiKeyId.is_in(key_ids)),
-                ),
-        );
+        if owned.is_empty() {
+            Some(Vec::new())
+        } else {
+            let map = crate::grpc::agent_visible_site_map(&state.db).await?;
+            Some(
+                map.into_iter()
+                    .filter(|(_, sites)| {
+                        sites.iter().any(|id| owned.contains(id))
+                    })
+                    .map(|(agent_id, _)| agent_id)
+                    .collect(),
+            )
+        }
+    };
+    if let Some(ids) = &visible_agent_ids {
+        condition = condition.add(if ids.is_empty() {
+            // SeaORM renders an empty `IN` list inconsistently across
+            // backends; an impossible id keeps the predicate explicit.
+            agent::Column::Id.eq(Uuid::nil())
+        } else {
+            agent::Column::Id.is_in(ids.clone())
+        });
     }
     if let Some(id) = site_filter {
-        let assigned: Vec<Uuid> = agent_sites::Entity::find()
-            .filter(agent_sites::Column::SiteId.eq(id))
-            .all(&state.db)
-            .await?
-            .into_iter()
-            .map(|row| row.agent_id)
-            .collect();
-        let mut site_condition =
-            Condition::any().add(agent::Column::SiteId.eq(id));
-        if !assigned.is_empty() {
-            site_condition =
-                site_condition.add(agent::Column::Id.is_in(assigned));
-        }
-        condition = condition.add(site_condition);
+        let serving = crate::grpc::agents_serving_site(&state.db, id).await?;
+        condition = condition.add(if serving.is_empty() {
+            agent::Column::Id.eq(Uuid::nil())
+        } else {
+            agent::Column::Id.is_in(serving)
+        });
     }
     if let Some(status) = non_empty(&query.status) {
         if !agent_status::is_valid(&status) {
@@ -934,7 +939,7 @@ async fn list(
 
     let total = paginator.num_items().await?;
     let rows = paginator.fetch_page(pagination.index()).await?;
-    let items = enrich(&state, rows).await?;
+    let items = enrich(&state, rows, &current).await?;
 
     Ok(Json(Page::new(items, total, pagination)))
 }
@@ -947,7 +952,7 @@ async fn show(
 ) -> Result<Json<AgentResponse>, ApiError> {
     let id = parse_uuid(&agent_id, "agent id")?;
     let row = load_agent(&state, id, &current).await?;
-    let mut items = enrich(&state, vec![row]).await?;
+    let mut items = enrich(&state, vec![row], &current).await?;
     Ok(Json(items.remove(0)))
 }
 
@@ -1029,7 +1034,7 @@ async fn update(
     }
 
     let row = load_agent(&state, id, &current).await?;
-    let mut items = enrich(&state, vec![row]).await?;
+    let mut items = enrich(&state, vec![row], &current).await?;
     Ok(Json(items.remove(0)))
 }
 
@@ -1045,11 +1050,10 @@ fn validate_site_scope(scope: &str) -> Result<(), ApiError> {
 
 /// `PUT /api/v1/agents/{agent_id}/sites` — set the agent's site scope.
 ///
-/// `all` keeps the historical behaviour (every site owned by the agent's API
-/// key); `selected` limits the config bundle to the listed sites, which is the
-/// memory win for a multi-site edge. Assignments are validated against the
-/// API key owner, so an admin cannot make one tenant's agent serve another
-/// tenant's site.
+/// `all` means every site in the deployment; `selected` limits the config
+/// bundle to the listed sites, which is the memory win for a multi-site edge.
+/// Assignments are bound to the agent, not to the site's creator: an
+/// administrator may assign any site to any agent.
 async fn update_sites(
     State(state): State<AppState>,
     current: AuthUser,
@@ -1070,36 +1074,14 @@ async fn update_sites(
             if !seen.insert(site_id) {
                 continue;
             }
-            let site = site::Entity::find_by_id(site_id)
+            let _site = site::Entity::find_by_id(site_id)
                 .one(&state.db)
                 .await?
                 .ok_or_else(|| {
                     ApiError::NotFound(format!("site {site_id} not found"))
                 })?;
-            // The agent's key owner is the security boundary; the caller's
-            // read permission is checked separately for non-admin accounts.
-            let key_id = row.api_key_id.ok_or_else(|| {
-                ApiError::BadRequest(
-                    "agent has no API key; cannot assign sites".to_string(),
-                )
-            })?;
-            let key = api_key::Entity::find_by_id(key_id)
-                .one(&state.db)
-                .await?
-                .ok_or_else(|| {
-                    ApiError::BadRequest(
-                        "agent API key no longer exists".to_string(),
-                    )
-                })?;
-            if site.user_id != key.user_id {
-                return Err(ApiError::BadRequest(format!(
-                    "agent API key does not own site {}",
-                    site.domain
-                )));
-            }
-            if !current.is_admin() {
-                load_site_read(&state.db, site_id, &current).await?;
-            }
+            // Assignment is bound to the agent, not to the site's creator:
+            // an administrator may assign any site to any agent.
             site_ids.push(site_id);
         }
     }
@@ -1141,7 +1123,7 @@ async fn update_sites(
     );
 
     let row = load_agent(&state, id, &current).await?;
-    let mut items = enrich(&state, vec![row]).await?;
+    let mut items = enrich(&state, vec![row], &current).await?;
     Ok(Json(items.remove(0)))
 }
 
@@ -1304,34 +1286,30 @@ pub async fn load_agent(
         .ok_or_else(|| ApiError::NotFound(format!("agent {id} not found")))?;
 
     if !current.is_admin() {
-        if let Some(site_id) = row.site_id {
-            // `load_site_read` hides sites owned by somebody else behind a 404.
-            load_site_read(&state.db, site_id, current).await?;
-        } else {
-            // An unbound agent serves every site of its API key's owner —
-            // visible only to that owner (mirrors `agent_visible_site_ids`).
-            let owned_by_caller = match row.api_key_id {
-                Some(key_id) => api_key::Entity::find_by_id(key_id)
-                    .one(&state.db)
-                    .await?
-                    .map(|key| key.user_id == current.id)
-                    .unwrap_or(false),
-                None => false,
-            };
-            if !owned_by_caller {
-                return Err(ApiError::NotFound(format!(
-                    "agent {id} not found"
-                )));
-            }
+        let owned: Vec<Uuid> = site::Entity::find()
+            .filter(site::Column::UserId.eq(current.id))
+            .all(&state.db)
+            .await?
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        let visible =
+            crate::grpc::agent_visible_site_ids(&state.db, &row).await?;
+        if !visible.iter().any(|site_id| owned.contains(site_id)) {
+            return Err(ApiError::NotFound(format!("agent {id} not found")));
         }
     }
     Ok(row)
 }
 
 /// Attaches live connection state and site domain to agent rows.
+///
+/// Non-admin callers only see the site ids/domains they own, so an agent
+/// shared across sites never reveals another tenant's domains.
 async fn enrich(
     state: &AppState,
     rows: Vec<agent::Model>,
+    current: &AuthUser,
 ) -> Result<Vec<AgentResponse>, ApiError> {
     let agent_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
     let assignments: std::collections::HashMap<Uuid, Vec<Uuid>> =
@@ -1371,14 +1349,32 @@ async fn enrich(
         }
     };
 
+    let allowed_sites: Option<std::collections::HashSet<Uuid>> =
+        if current.is_admin() {
+            None
+        } else {
+            Some(
+                site::Entity::find()
+                    .filter(site::Column::UserId.eq(current.id))
+                    .all(&state.db)
+                    .await?
+                    .into_iter()
+                    .map(|row| row.id)
+                    .collect(),
+            )
+        };
+
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let connected = state.agents.is_connected(&row.id).await;
-        let site_ids = if row.site_scope == "selected" {
+        let mut site_ids: Vec<Uuid> = if row.site_scope == "selected" {
             assignments.get(&row.id).cloned().unwrap_or_default()
         } else {
             row.site_id.into_iter().collect()
         };
+        if let Some(allowed) = &allowed_sites {
+            site_ids.retain(|id| allowed.contains(id));
+        }
         let site_domains: Vec<String> = site_ids
             .iter()
             .filter_map(|id| domains.get(id).cloned())
@@ -1389,8 +1385,18 @@ async fn enrich(
             .is_none_or(|target| row.config_hash.as_deref() == Some(target));
         out.push(AgentResponse {
             id: row.id,
-            site_domain: row.site_id.and_then(|id| domains.get(&id).cloned()),
-            site_id: row.site_id,
+            site_domain: row.site_id.and_then(|id| {
+                allowed_sites
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(&id))
+                    .then(|| domains.get(&id).cloned())
+                    .flatten()
+            }),
+            site_id: row.site_id.filter(|id| {
+                allowed_sites
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(id))
+            }),
             site_scope: row.site_scope.clone(),
             acme_issuer: row.acme_issuer,
             tags: row.tags.clone(),

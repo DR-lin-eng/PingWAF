@@ -1847,7 +1847,9 @@ plaintext is shown once, at creation; the row keeps a bcrypt hash and the first
 ### GET /keys
 
 List API keys (paginated). Administrators see every key, other callers see their
-own. The plaintext is never returned here.
+own. The plaintext is never returned here. Keys minted by the system
+(`_all-in-one-bootstrap` and `agent-enrollment-*`) are owned by a hidden system
+principal and are reported with `is_system: true` and no `creator`.
 
 ### POST /keys
 
@@ -1905,14 +1907,16 @@ Administrators may revoke any key, other callers only their own.
 
 ### GET /agents
 
-List registered agents.
+List registered agents. Administrators see the whole fleet; other accounts see
+only agents that serve at least one of their sites (and only their own site
+ids/domains in each row).
 
 **Query Parameters:**
 | Param | Type | Description |
 |-------|------|-------------|
 | `page` | int | Page number |
 | `page_size` | int | Items per page |
-| `site_id` | string | Filter by site |
+| `site_id` | string | Filter to agents that serve this site (bound, selected, all-scope or tag-targeted) |
 | `status` | string | Filter: `online`, `offline`, `degraded` |
 | `search` | string | Case-insensitive substring match against `display_name`, `hostname` and `ip_address` |
 
@@ -1999,17 +2003,22 @@ keeps one shape for the console without breaking callers that read
 
 `site_scope` controls which site configurations the agent receives:
 
-- **`all`** (legacy default) — every site owned by the agent's API key. This is
-  the highest-memory mode and the behaviour before per-agent assignment.
-- **`selected`** — only the sites in `site_ids` / `site_domains`. An empty
-  list is valid and leaves the agent with no site configuration (an idle
-  node); it still heartbeats and can be assigned later.
+- **`all`** (default) — every site in the deployment. A site whose
+  `target_tags` is non-empty still follows tag matching and is only delivered
+  to agents carrying a matching tag. This is the highest-memory mode.
+- **`selected`** — the sites in `site_ids` / `site_domains`, plus any
+  tag-targeted site matching the agent's tags. An empty list is valid and
+  leaves the agent with no site configuration (an idle node); it still
+  heartbeats and can be assigned later.
 
 `site_id` / `site_domain` are the legacy single-binding fields and are `null`
-for a selected agent; use `site_ids` / `site_domains`. Assignments are
-validated against the API key's owner, so one tenant's agent can never receive
-another tenant's site. `PUT /agents/{agent_id}/sites` changes the scope and
-immediately re-pushes the agent's configuration.
+for a selected agent; use `site_ids` / `site_domains`. Delivery is bound to
+the agent, not to the account that created the site: an administrator may
+assign any site to any agent. For delivery, the API key's owner is audit
+metadata only (it is still checked when authenticating the key itself).
+Console site ownership (`sites.user_id`) still limits non-admin console access
+to sites, and only administrators may manage agents. `PUT /agents/{agent_id}/sites`
+changes the scope and immediately re-pushes the agent's configuration.
 
 Three address fields describe a node from different vantage points, and they
 answer different questions:
@@ -2059,10 +2068,12 @@ the previous one as `<exe>.prev`, and then re-exec. See
 
 ### POST /agents/enroll
 
-Mint an agent API key and get back the command that brings a node online. Any
-account with write access (non-viewer). The agent registers itself over gRPC on
-first connect, so running the returned command is all that is needed for the
-node to appear in `GET /agents`.
+Mint an agent API key and get back the command that brings a node online.
+Requires administrator write access. The key is owned by the hidden system
+principal, not by the requesting administrator, so disabling that account does
+not strand the enrolled node. The agent registers itself over gRPC on first
+connect, so running the returned command is all that is needed for the node to
+appear in `GET /agents`.
 
 **Request:**
 ```json
@@ -2208,10 +2219,10 @@ Set the agent's site scope and replace its assignments. Requires write access.
 
 - `scope` is `all` or `selected`; anything else answers `400`.
 - `all` clears the assignment rows and the legacy single binding, restoring
-  "every site owned by the API key".
+  "every site in the deployment".
 - `selected` replaces the assignment set; duplicate ids are ignored, an empty
-  list is allowed, and every site must belong to the agent API key's owner
-  (otherwise `400`). Non-admin callers also need read access to each site.
+  list is allowed, and any existing site may be assigned. The endpoint requires
+  administrator write access.
 - The response is the updated agent object (same shape as the list item). The
   control plane pushes the new configuration to a connected agent immediately;
   an offline agent receives it on reconnect.
@@ -2887,11 +2898,12 @@ exception is consulted: a paused site (maintenance page), a fail-closed edge
 ### Agent capability requirements
 
 Path scopes are interpreted by the edge agent, so what the control plane may
-accept depends on the agent versions serving the site. An agent is bound to a
-site either explicitly (`agents.site_id`) or — when unbound — to every site
-owned by the user its API key belongs to. A site with **no serving agent is
-not gated** (there is nothing to push to), and an agent whose reported version
-cannot be parsed counts as *not* supporting the capability (fail-closed).
+accept depends on the agent versions serving the site. An agent serves a site
+through its explicit binding/assignment, through `site_scope = "all"` (every
+site in the deployment), or through a matching `target_tags` label. A site
+with **no serving agent is not gated** (there is nothing to push to), and an
+agent whose reported version cannot be parsed counts as *not* supporting the
+capability (fail-closed).
 
 | Capability | Minimum agent version | Evidence |
 |------------|----------------------|----------|
@@ -3249,11 +3261,10 @@ Purge cached content.
 }
 ```
 
-**Delivery scope (D09).** `site_id` is required. The command reaches the
-agents **bound to that site plus the global (unbound) agents** (the latter
-serve the site through their key's owner). An agent bound to *another* site
-is never included, so one tenant's purge cannot spill onto another tenant's
-edges.
+**Delivery scope (D09).** `site_id` is required. The command reaches every
+agent that serves that site under the shared visibility predicate — bound,
+selected, all-scope and tag-targeted agents. An agent that serves no site is
+never included.
 
 There is no request form that purges "everything on every edge": the
 `purge_target_agents(None)` branch inside the control plane is reserved for a
@@ -6681,7 +6692,7 @@ table does not reshuffle between polls:
 | `process_rss_bytes` | RSS of the agent process itself — the binary's own memory, distinct from the node's `memory_bytes` — in bytes; `null` = never reported (an agent build older than the field), not zero |
 | `connections` | Connections currently handled by the edge process; `null` = never reported (e.g. metric shipping disabled) |
 | `rps` | Requests per second handled by the edge; **`null` for every node today** — the heartbeat carries the counter but the control plane retains no per-agent copy, so the field has no data source. It stays in the contract because it is the figure operators ask for first |
-| `sites` | Sites this agent serves: `1` for a bound agent; for a global (unbound) agent, every site of its API key's owner — the same visibility the config push uses |
+| `sites` | Sites this agent serves: `1` for a bound agent; for an all-scope agent, every site in the deployment; for selected/tag-targeted agents, the shared visibility count the config push uses |
 | `last_seen` | Last heartbeat, server time; `null` = never heard from |
 
 Fields the control plane does not know yet are `null` rather than `0`: a

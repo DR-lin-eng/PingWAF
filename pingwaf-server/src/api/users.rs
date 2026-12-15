@@ -76,6 +76,7 @@ async fn list(
 ) -> Result<Json<Page<UserResponse>>, ApiError> {
     let pagination = query.pagination.normalise();
     let paginator = user::Entity::find()
+        .filter(user::Column::Role.ne(role::SYSTEM))
         .order_by_asc(user::Column::CreatedAt)
         .paginate(&state.db, pagination.limit());
     let total = paginator.num_items().await?;
@@ -187,6 +188,7 @@ async fn update(
     let account = user::Entity::find_by_id(id)
         .one(&state.db)
         .await?
+        .filter(|row| row.role != role::SYSTEM)
         .ok_or_else(|| ApiError::NotFound(format!("user {id} not found")))?;
 
     // Self-service profile changes go through `/auth/me`; role and status

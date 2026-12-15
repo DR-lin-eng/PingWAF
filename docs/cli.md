@@ -114,12 +114,14 @@ written into `[agent]` (a `pingwaf.toml.bak-<timestamp>` copy is kept first) and
 the plan summary shows the effective URL, marking it "from the existing config
 file" when the file wins.
 
-> An agent-only node is currently **unbound**: it receives every site owned by
-> the API key's owner, not one site. The control plane must be **0.32.40 or
-> newer** when it is the ACME issuer, so issued PEMs are synced and pushed;
-> otherwise each agent starts its own HTTP-01 order and fails behind the
-> control plane. See [deployment.md → Edge Agent](deployment.md#edge-agent)
-> for the CA, `server_tls_name`, and `PINGAP_DISABLE_ACME` details.
+> An agent defaults to `site_scope = "all"`, receiving every site in the
+> deployment; use the agent's **Manage sites** dialog (`selected`) or the
+> site's `target_tags` to narrow the set. Delivery is bound to the agent, not
+> to the site creator. The control plane must be **0.32.40 or newer** when it
+> is the ACME issuer, so issued PEMs are synced and pushed; otherwise each
+> agent starts its own HTTP-01 order and fails behind the control plane. See
+> [deployment.md → Edge Agent](deployment.md#edge-agent) for the CA,
+> `server_tls_name`, and `PINGAP_DISABLE_ACME` details.
 
 ## Global options
 

@@ -626,12 +626,14 @@ the control plane in `/etc/hosts` instead.
 
 Create the enrollment key from the console's **Nodes → Add node** flow (or
 `POST /api/v1/agents/enroll`); it returns the install command. A generic
-**Settings → API Keys** key is also accepted, but both are unbound: an agent
-receives **every site owned by the key's owner**, not just one site. The
-control plane's own dashboard site (typically `waf.<domain>` with upstream
-`127.0.0.1:9080`) is included; on an edge that loopback has no dashboard and
-the site returns 502. There is no per-node site binding yet, so use a
-dedicated control plane or remove sites an edge must not run.
+**Settings → API Keys** key is also accepted. A new agent starts with
+`site_scope = "all"` and receives **every site in the deployment**; use the
+agent's **Manage sites** dialog to narrow it to selected sites, or target a
+site to tags with `target_tags`. Delivery is bound to the agent, not to the
+site creator. The control plane's own dashboard site (typically `waf.<domain>`
+with upstream `127.0.0.1:9080`) is included in the default scope; on an edge
+that loopback has no dashboard and the site returns 502, so assign the edge
+only the sites it should run (or exclude that site with tags).
 
 For ACME, the control plane must be **0.32.40 or newer**: that release syncs
 the PEMs issued by its embedded data plane into `site_certificates` and pushes

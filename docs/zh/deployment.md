@@ -69,9 +69,10 @@ curl -sk -o /dev/null -w '%{http_code}\n' https://localhost:9080/healthz   # 期
   `systemctl edit pingwaf` 覆盖。
 - **已有配置优先**：如果 `/etc/pingwaf/pingwaf.toml` 已存在，安装器不会改写它，`--server-url` / `--api-key`
   不会生效；agent 模式以文件为准。以启动日志里的 `server_url=...` 为准，需要变更时编辑 `[agent]` 后重启。
-- **Agent 未绑定站点**：当前 agent 会收到 API key 属主的**全部站点**，而不是单个站点；控制面自身的控制台站点
-  （通常上游为 `127.0.0.1:9080`）也会被下发，在边缘节点上该回环地址没有控制台，站点会 502。尚无按节点绑定站点的
-  API，部署边缘时应使用专用控制面，或删除边缘不应运行的站点。
+- **Agent 站点范围**：新建 agent 默认 `site_scope = "all"`，会收到**部署内的全部站点**；可在 agent 的
+  **管理站点** 中改为 `selected` 指定站点，或在站点上配置 `target_tags` 按标签下发。下发只和 agent 绑定，
+  不再按站点创建者过滤。控制面自身的控制台站点（通常上游为 `127.0.0.1:9080`）也在默认范围内，边缘节点上
+  该回环地址没有控制台，站点会 502，因此应只给边缘分配它需要运行的站点，或用标签排除该站点。
 - **控制面版本要求**：如果控制面是 ACME 签发者（常见 all-in-one），需 **0.32.40+** 才会把内嵌数据面签发的 PEM
   同步到 `site_certificates` 并推送给 agent。旧控制面只下发 `acme_email`、没有 PEM，每个 agent 会自己发起
   HTTP-01；验证请求落到 80 端口所属实例（通常是控制面）而不是 agent，最终 `acme_failed`。暂不能升级控制面时，

@@ -219,7 +219,10 @@ pub fn routes() -> Router<AppState> {
 async fn status(
     State(state): State<AppState>,
 ) -> Result<Json<AuthStatus>, ApiError> {
-    let count = user::Entity::find().count(&state.db).await?;
+    let count = user::Entity::find()
+        .filter(user::Column::Role.ne(role::SYSTEM))
+        .count(&state.db)
+        .await?;
     let settings = crate::api::console_auth::load_settings(&state).await?;
     let oidc_providers = console_oidc_provider::Entity::find()
         .filter(console_oidc_provider::Column::Enabled.eq(true))
@@ -314,6 +317,11 @@ async fn login(
         tracing::debug!(%email, "login failed: account disabled");
         return Err(ApiError::Unauthorized("account is disabled".to_string()));
     }
+    if !role::is_valid(&account.role) {
+        tracing::debug!(%email, role = %account.role, "login failed: non-console role");
+        return Err(ApiError::Unauthorized(INVALID_CREDENTIALS.to_string())
+            .with_code("auth.invalid_credentials"));
+    }
     if !crate::api::console_auth::password_login_allowed(&state, &account)
         .await?
     {
@@ -364,7 +372,10 @@ async fn register(
     validate_password(&payload.password)
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
 
-    let existing_users = user::Entity::find().count(&state.db).await?;
+    let existing_users = user::Entity::find()
+        .filter(user::Column::Role.ne(role::SYSTEM))
+        .count(&state.db)
+        .await?;
     if existing_users > 0
         && !crate::api::console_auth::load_settings(&state)
             .await?
@@ -394,7 +405,10 @@ async fn register(
                 ))
                 .await?;
 
-                let existing = user::Entity::find().count(txn).await?;
+                let existing = user::Entity::find()
+                    .filter(user::Column::Role.ne(role::SYSTEM))
+                    .count(txn)
+                    .await?;
                 if existing > 0 && !allow_registration {
                     return Err(ApiError::Forbidden(
                         "registration is disabled on this server".to_string(),

@@ -60,12 +60,12 @@ use crate::grpc::registry::{
     AgentRegistry, ConfigDrift, HeartbeatMetrics, COMMAND_CHANNEL_CAPACITY,
 };
 use crate::models::{
-    access_log, action, agent, agent_blocked_ip, agent_metric, agent_sites,
-    agent_status, api_key, certificate_events, certificate_links, geo_rules,
-    host_sample, ip_access_rules, path_exceptions, rules::rules,
-    security_event, site, site_basic_auth, site_certificates, site_oidc,
-    site_ssl, site_upstream_pools, tunnel_connector, tunnel_session,
-    tunnel_status, waf_settings,
+    access_log, action, agent, agent_blocked_ip, agent_metric, agent_status,
+    api_key, certificate_events, certificate_links, geo_rules, host_sample,
+    ip_access_rules, path_exceptions, rules::rules, security_event, site,
+    site_basic_auth, site_certificates, site_oidc, site_ssl,
+    site_upstream_pools, tunnel_connector, tunnel_session, tunnel_status,
+    waf_settings,
 };
 
 /// Stream type returned by the server-streaming RPCs.
@@ -229,64 +229,16 @@ impl ControlPlaneService {
             .to_string()
     }
 
-    /// Sites this agent is allowed to see: its own binding, or every site owned
-    /// by the user that issued its API key.
+    /// Sites this agent serves.
     ///
     /// `pub(crate)` because the visitor-auth RPCs in `grpc/visitor_auth.rs`
-    /// scope their answers by the same set.
+    /// scope their answers by the same set. The shared helper is the single
+    /// source of truth for the config push and every visibility consumer.
     pub(crate) async fn visible_sites(
         &self,
         row: &agent::Model,
     ) -> Result<Vec<site::Model>, Status> {
-        if row.site_scope == "selected" {
-            let Some(key_id) = row.api_key_id else {
-                return Ok(Vec::new());
-            };
-            let key = api_key::Entity::find_by_id(key_id)
-                .one(&self.db)
-                .await
-                .map_err(db_status)?
-                .ok_or_else(|| {
-                    Status::unauthenticated("API key was revoked")
-                })?;
-            let assigned: Vec<Uuid> = agent_sites::Entity::find()
-                .filter(agent_sites::Column::AgentId.eq(row.id))
-                .all(&self.db)
-                .await
-                .map_err(db_status)?
-                .into_iter()
-                .map(|assignment| assignment.site_id)
-                .collect();
-            if assigned.is_empty() {
-                return Ok(Vec::new());
-            }
-            return site::Entity::find()
-                .filter(site::Column::Id.is_in(assigned))
-                .filter(site::Column::UserId.eq(key.user_id))
-                .all(&self.db)
-                .await
-                .map_err(db_status);
-        }
-        if let Some(site_id) = row.site_id {
-            let owned = site::Entity::find_by_id(site_id)
-                .one(&self.db)
-                .await
-                .map_err(db_status)?;
-            return Ok(owned.into_iter().collect());
-        }
-
-        let Some(key_id) = row.api_key_id else {
-            return Ok(Vec::new());
-        };
-        let key = api_key::Entity::find_by_id(key_id)
-            .one(&self.db)
-            .await
-            .map_err(db_status)?
-            .ok_or_else(|| Status::unauthenticated("API key was revoked"))?;
-
-        site::Entity::find()
-            .filter(site::Column::UserId.eq(key.user_id))
-            .all(&self.db)
+        crate::grpc::agent_visible_sites(&self.db, row)
             .await
             .map_err(db_status)
     }
@@ -546,12 +498,12 @@ impl ControlPlaneTrait for ControlPlaneService {
         let now = Utc::now();
         let status = agent_status::ONLINE.to_string();
         // Agents are never auto-bound to a site: a binding narrows
-        // `visible_sites` to that single site, so an agent registered while its
-        // owner had one site silently stopped receiving every later site — the
+        // `visible_sites` to that single site, so an agent registered while
+        // it had one site silently stopped receiving every later site — the
         // new site's config push found no bound agent and was skipped, leaving
         // certificates pending with nothing on the edge to issue them. An
-        // unbound agent serves all of the owner's sites; a future manual
-        // binding API can narrow the scope explicitly.
+        // unbound agent serves every site in the deployment; the operator can
+        // narrow it to `selected` or tags explicitly.
         let site_id = None;
         // The embedded all-in-one issuer reaches the control plane over
         // loopback; a remote agent starts as a consumer and must be marked
@@ -4295,8 +4247,8 @@ mod tests {
     /// DR32-08: after a visibility refresh, a site the agent was unbound from
     /// is no longer accepted and a newly bound one is; an unchanged set
     /// reports no change so the periodic refresh logs one line per real
-    /// change only, and an empty refresh (agent unbound everywhere, or the
-    /// key's owner lost the sites) rejects everything.
+    /// change only, and an empty refresh (agent serves no site, or its key
+    /// was revoked) rejects everything.
     #[test]
     fn visibility_refresh_updates_the_accepted_site_set() {
         let old_site = Uuid::new_v4();

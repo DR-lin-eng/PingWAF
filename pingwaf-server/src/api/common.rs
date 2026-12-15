@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::api::error::ApiError;
 use crate::auth::AuthUser;
-use crate::models::{acme_challenge, agent, agent_sites, site};
+use crate::models::{acme_challenge, agent, site};
 
 /// [`axum::Json`] with API-consistent rejection bodies.
 ///
@@ -370,17 +370,12 @@ pub fn scope_site(
 
 /// Whether `agent_id` may act on `site_id` (D09/D10).
 ///
-/// The single authorisation check the cache purge and the agent log paths share.
-/// An agent row must exist *and* the site must be one it actually serves:
-///
-/// - a site-bound agent (`agent.site_id = Some(id)`) only for that one site;
-/// - an unbound ("global") agent only for a site that exists — it serves
-///   whichever sites its API key's owner has, and the caller has already
-///   established that ownership through [`load_site`].
-///
-/// Anything else — a missing agent, a site-bound agent asked about somebody
-/// else's site, a dangling `site_id` — is `false`. Returns an error only when
-/// the database itself failed, so a transport hiccup never reads as "denied".
+/// The single authorisation check the cache purge and the agent log paths
+/// share. It delegates to the shared visibility predicate, so it follows the
+/// same all / selected / tag-targeted rules as the config push. A missing
+/// agent, a revoked API key or a site the agent does not serve all answer
+/// `false`. Returns an error only when the database itself failed, so a
+/// transport hiccup never reads as "denied".
 pub(crate) async fn agent_may_touch_site(
     db: &DatabaseConnection,
     agent_id: Uuid,
@@ -389,64 +384,43 @@ pub(crate) async fn agent_may_touch_site(
     let Some(row) = agent::Entity::find_by_id(agent_id).one(db).await? else {
         return Ok(false);
     };
-    if row.site_scope == "selected" {
-        return Ok(agent_sites::Entity::find()
-            .filter(agent_sites::Column::AgentId.eq(agent_id))
-            .filter(agent_sites::Column::SiteId.eq(site_id))
-            .one(db)
-            .await?
-            .is_some());
-    }
-    match row.site_id {
-        Some(bound) => Ok(bound == site_id),
-        // A global agent sees every site that exists; a stale id in an agent
-        // report is not a site at all, so it is refused.
-        None => Ok(site::Entity::find_by_id(site_id).one(db).await?.is_some()),
-    }
+    let visible = crate::grpc::agent_visible_site_ids(db, &row).await?;
+    Ok(visible.contains(&site_id))
 }
 
 /// The agents a purge for `site_id` may be sent to (D09).
 ///
-/// A site-level purge reaches the agents bound to the site plus the global
-/// (unbound) ones, which serve it through their key's owner; a purge with no
-/// site reaches only the global agents, because a site-bound agent cannot cache
-/// anything outside its own site. Agents bound to *another* site are never in
-/// the result, which is what stops an unbound-agent sweep from spilling one
-/// tenant's purge into another's edges.
+/// Every agent that serves the site under the shared visibility predicate —
+/// bound, selected, all-scope or tag-targeted — is a target. The reserved
+/// `None` branch keeps the historical set of unbound all-scope agents for a
+/// future deployment-wide purge.
 pub(crate) async fn purge_target_agents(
     db: &DatabaseConnection,
     site_id: Option<Uuid>,
 ) -> Result<Vec<agent::Model>, ApiError> {
-    let condition = match site_id {
+    match site_id {
         Some(id) => {
-            let assigned: Vec<Uuid> = agent_sites::Entity::find()
-                .filter(agent_sites::Column::SiteId.eq(id))
+            let visible = crate::grpc::agent_visible_site_map(db).await?;
+            Ok(agent::Entity::find()
                 .all(db)
                 .await?
                 .into_iter()
-                .map(|row| row.agent_id)
-                .collect();
-            let mut condition =
-                Condition::any().add(agent::Column::SiteId.eq(id)).add(
-                    Condition::all()
-                        .add(agent::Column::SiteId.is_null())
-                        .add(agent::Column::SiteScope.eq("all")),
-                );
-            if !assigned.is_empty() {
-                condition = condition.add(agent::Column::Id.is_in(assigned));
-            }
-            condition
+                .filter(|row| {
+                    visible
+                        .get(&row.id)
+                        .is_some_and(|sites| sites.contains(&id))
+                })
+                .collect())
         },
-        // Reserved for a future global purge: no HTTP caller passes `None`
-        // today (`POST /cache/purge` requires `site_id`). Kept because a
-        // global endpoint would select exactly this set.
-        None => Condition::any().add(
-            Condition::all()
-                .add(agent::Column::SiteId.is_null())
-                .add(agent::Column::SiteScope.eq("all")),
-        ),
-    };
-    Ok(agent::Entity::find().filter(condition).all(db).await?)
+        None => Ok(agent::Entity::find()
+            .filter(
+                Condition::all()
+                    .add(agent::Column::SiteId.is_null())
+                    .add(agent::Column::SiteScope.eq("all")),
+            )
+            .all(db)
+            .await?),
+    }
 }
 
 /// Maximum number of tags one agent or site may carry.

@@ -1205,15 +1205,13 @@ async fn purge(
 
     let urls = normalize_purge_urls(&payload)?;
 
-    // Only the agents that actually serve this site: the ones bound to it plus
-    // the global (unbound) ones, which serve it through their key's owner
-    // (D09). Before, every unbound agent was swept in regardless of whom it
-    // belonged to, so one tenant's purge reached another tenant's edges.
+    // Only the agents that actually serve this site under the shared
+    // visibility predicate (bound, selected, all-scope or tag-targeted).
     //
-    // Two filters, deliberately: the query narrows the candidate set, and each
+    // Two filters, deliberately: the candidate list narrows the set, and each
     // candidate is then re-checked through `agent_may_touch_site` so the
-    // decision lives in exactly one place — a future change to the query can
-    // only widen the candidate set, never the set that is actually sent to.
+    // decision lives in exactly one place — a future change to the candidate
+    // query can only widen the set, never the set that is actually sent to.
     let candidates = purge_target_agents(&state.db, Some(id)).await?;
     let mut targets = Vec::with_capacity(candidates.len());
     for candidate in candidates {

@@ -500,8 +500,8 @@ export function AgentsPage() {
             </span>
           )
         }
-        // `all` agents serve every site of their owner (config-push
-        // visibility) — "all sites", not "unassigned".
+        // `all` agents serve every site in the deployment (tag-targeted sites
+        // still follow their tags) — "all sites", not "unassigned".
         return (
           <span className="text-[13px] text-fg-subtle" title={t('pages.agents.allSitesHint')}>
             {t('pages.agents.allSites')}

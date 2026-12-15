@@ -28,7 +28,7 @@ use pingwaf_proto::control_plane::{
 use sea_orm::{
     ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use crate::api::agents::command_type;
@@ -57,12 +57,154 @@ pub(crate) fn site_is_visible(
         .any(|tag| agent_tags.iter().any(|agent_tag| agent_tag == tag))
 }
 
-/// The sites an agent serves: its binding when it has one, otherwise every
-/// site owned by its API key's user. Mirrors the gRPC `visible_sites`, and is
-/// what an `UpdateSite` payload must carry — the agent applies the payload
-/// authoritatively, dropping any cached site the payload does not list.
+/// Whether the agent's own scope selects `site_id`, before the tag override.
 ///
-/// A site's `target_tags` outrank the agent's scope: see [`site_is_visible`].
+/// `all` covers every site, `selected` covers the assignment rows, and the
+/// legacy single binding covers that one site. Ownership of the site is never
+/// part of this decision.
+fn scope_allows_site(
+    site_scope: &str,
+    bound_site: Option<Uuid>,
+    assigned: Option<&HashSet<Uuid>>,
+    site_id: Uuid,
+) -> bool {
+    let scope_all = site_scope != "selected" && bound_site.is_none();
+    let bound_allows = site_scope != "selected" && bound_site == Some(site_id);
+    scope_all
+        || bound_allows
+        || assigned.is_some_and(|ids| ids.contains(&site_id))
+}
+
+/// Whether one site is delivered to the agent, given the agent's assignment
+/// rows (only for `selected`).
+fn site_visible_to_agent(
+    agent_row: &agent::Model,
+    assigned: Option<&HashSet<Uuid>>,
+    row: &site::Model,
+) -> bool {
+    let scope_allows = scope_allows_site(
+        &agent_row.site_scope,
+        agent_row.site_id,
+        assigned,
+        row.id,
+    );
+    site_is_visible(&row.target_tags, &agent_row.tags, scope_allows)
+}
+
+/// A consistent snapshot of the inputs that decide which sites an agent
+/// serves. Loading it once keeps fleet-wide callers (agent listing, tags,
+/// system counts, purge targeting) from re-reading every site per agent.
+pub(crate) struct VisibilitySnapshot {
+    sites: Vec<site::Model>,
+    assignments: HashMap<Uuid, HashSet<Uuid>>,
+    keys: HashSet<Uuid>,
+}
+
+/// Loads the sites, agent-site assignments and API key ids used by the
+/// visibility predicate.
+pub(crate) async fn load_visibility_snapshot<C>(
+    db: &C,
+) -> Result<VisibilitySnapshot, DbErr>
+where
+    C: sea_orm::ConnectionTrait,
+{
+    let sites = site::Entity::find().all(db).await?;
+    let mut assignments: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
+    for row in agent_sites::Entity::find().all(db).await? {
+        assignments
+            .entry(row.agent_id)
+            .or_default()
+            .insert(row.site_id);
+    }
+    let keys = api_key::Entity::find()
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|key| key.id)
+        .collect();
+    Ok(VisibilitySnapshot {
+        sites,
+        assignments,
+        keys,
+    })
+}
+
+impl VisibilitySnapshot {
+    /// Whether the agent's API key still exists. Revoking a key leaves the
+    /// agent serving nothing even before its next authentication attempt.
+    fn has_key(&self, agent_row: &agent::Model) -> bool {
+        agent_row
+            .api_key_id
+            .is_some_and(|key_id| self.keys.contains(&key_id))
+    }
+
+    /// The sites this agent serves, per the shared predicate.
+    ///
+    /// Delivery is bound to the agent, never to the account that created the
+    /// site: `all` covers every site in the deployment, `selected` covers the
+    /// rows in `agent_sites`, and a legacy single binding covers that one
+    /// site. A site's `target_tags` outrank the agent's scope (see
+    /// [`site_is_visible`]). The API key is checked only for existence — its
+    /// owner is audit metadata, not an authorization input.
+    pub(crate) fn visible_site_ids(
+        &self,
+        agent_row: &agent::Model,
+    ) -> Vec<Uuid> {
+        if !self.has_key(agent_row) {
+            return Vec::new();
+        }
+        let assigned = if agent_row.site_scope == "selected" {
+            self.assignments.get(&agent_row.id)
+        } else {
+            None
+        };
+        self.sites
+            .iter()
+            .filter(|row| site_visible_to_agent(agent_row, assigned, row))
+            .map(|row| row.id)
+            .collect()
+    }
+}
+
+/// The sites an agent serves. See [`VisibilitySnapshot::visible_site_ids`].
+///
+/// Single-agent callers avoid the fleet-wide snapshot: only this agent's key
+/// and assignment rows are read, so an RPC does not load every API key.
+pub(crate) async fn agent_visible_sites<C>(
+    db: &C,
+    agent_row: &agent::Model,
+) -> Result<Vec<site::Model>, DbErr>
+where
+    C: sea_orm::ConnectionTrait,
+{
+    let Some(key_id) = agent_row.api_key_id else {
+        return Ok(Vec::new());
+    };
+    if api_key::Entity::find_by_id(key_id).one(db).await?.is_none() {
+        return Ok(Vec::new());
+    }
+    let sites = site::Entity::find().all(db).await?;
+    let assigned: Option<HashSet<Uuid>> = if agent_row.site_scope == "selected"
+    {
+        Some(
+            agent_sites::Entity::find()
+                .filter(agent_sites::Column::AgentId.eq(agent_row.id))
+                .all(db)
+                .await?
+                .into_iter()
+                .map(|row| row.site_id)
+                .collect(),
+        )
+    } else {
+        None
+    };
+    Ok(sites
+        .into_iter()
+        .filter(|row| site_visible_to_agent(agent_row, assigned.as_ref(), row))
+        .collect())
+}
+
+/// The ids of [`agent_visible_sites`].
 pub(crate) async fn agent_visible_site_ids<C>(
     db: &C,
     agent_row: &agent::Model,
@@ -70,40 +212,44 @@ pub(crate) async fn agent_visible_site_ids<C>(
 where
     C: sea_orm::ConnectionTrait,
 {
-    let Some(key_id) = agent_row.api_key_id else {
-        return Ok(Vec::new());
-    };
-    let Some(key) = api_key::Entity::find_by_id(key_id).one(db).await? else {
-        return Ok(Vec::new());
-    };
-    // Ownership is the tenant boundary: tags only ever match within the
-    // key owner's sites, so a tag cannot widen access across tenants.
-    let sites = site::Entity::find()
-        .filter(site::Column::UserId.eq(key.user_id))
-        .all(db)
-        .await?;
-
-    let scope_all =
-        agent_row.site_scope != "selected" && agent_row.site_id.is_none();
-    let assigned: std::collections::HashSet<Uuid> =
-        if agent_row.site_scope == "selected" {
-            agent_sites::Entity::find()
-                .filter(agent_sites::Column::AgentId.eq(agent_row.id))
-                .all(db)
-                .await?
-                .into_iter()
-                .map(|row| row.site_id)
-                .collect()
-        } else {
-            agent_row.site_id.into_iter().collect()
-        };
-
-    Ok(sites
+    Ok(agent_visible_sites(db, agent_row)
+        .await?
         .into_iter()
-        .filter(|row| {
-            let scope_allows = scope_all || assigned.contains(&row.id);
-            site_is_visible(&row.target_tags, &agent_row.tags, scope_allows)
+        .map(|row| row.id)
+        .collect())
+}
+
+/// Every agent's visible site ids, computed from one snapshot.
+pub(crate) async fn agent_visible_site_map<C>(
+    db: &C,
+) -> Result<HashMap<Uuid, Vec<Uuid>>, DbErr>
+where
+    C: sea_orm::ConnectionTrait,
+{
+    let snapshot = load_visibility_snapshot(db).await?;
+    let agents = agent::Entity::find().all(db).await?;
+    Ok(agents
+        .into_iter()
+        .map(|row| {
+            let ids = snapshot.visible_site_ids(&row);
+            (row.id, ids)
         })
+        .collect())
+}
+
+/// Ids of the agents that currently serve `site_id`, from one snapshot.
+pub(crate) async fn agents_serving_site_map<C>(
+    db: &C,
+    site_id: Uuid,
+) -> Result<Vec<Uuid>, DbErr>
+where
+    C: sea_orm::ConnectionTrait,
+{
+    let snapshot = load_visibility_snapshot(db).await?;
+    let agents = agent::Entity::find().all(db).await?;
+    Ok(agents
+        .into_iter()
+        .filter(|row| snapshot.visible_site_ids(row).contains(&site_id))
         .map(|row| row.id)
         .collect())
 }
@@ -304,8 +450,8 @@ pub(crate) async fn notify_config_changed_for(
         }
     });
 
-    // Deliver to every agent that serves this site: agents bound to it, and
-    // unbound agents of the owning user (they run all of the owner's sites).
+    // Deliver to every agent that serves this site: bound agents, selected
+    // agents, all-scope agents and tag-targeted agents.
     let agents = match agent::Entity::find().all(db).await {
         Ok(rows) => rows,
         Err(err) => {
@@ -435,8 +581,8 @@ pub async fn notify_all_config_changed(state: &AppState, actor: Option<&str>) {
         return;
     }
 
-    // One bundle per distinct visibility set: unbound agents of one owner all
-    // share the same payload, so it is built once.
+    // One bundle per distinct visibility set: agents with the same visible
+    // sites share the same payload, so it is built once.
     let mut bundle_cache: HashMap<(Vec<Uuid>, bool), SiteConfig> =
         HashMap::new();
     let mut delivered = 0usize;
@@ -596,19 +742,13 @@ async fn push_visible_bundle(
 /// Ids of the agents that currently serve `site_id`.
 ///
 /// Must be resolved *before* the site row is deleted: afterwards a bound
-/// agent's `site_id` is NULL (`ON DELETE SET NULL`) and the site is gone from
-/// its owner's list, so nothing links the agent to the site any more.
+/// agent's `site_id` is NULL (`ON DELETE SET NULL`) and the site is gone, so
+/// nothing links the agent to it any more.
 pub async fn agents_serving_site(
     db: &DatabaseConnection,
     site_id: Uuid,
 ) -> Result<Vec<Uuid>, DbErr> {
-    let mut serving = Vec::new();
-    for row in agent::Entity::find().all(db).await? {
-        if agent_visible_site_ids(db, &row).await?.contains(&site_id) {
-            serving.push(row.id);
-        }
-    }
-    Ok(serving)
+    agents_serving_site_map(db, site_id).await
 }
 
 /// Tells the agents that served a deleted site what they serve now.
@@ -754,6 +894,35 @@ mod tests {
         assert!(site_is_visible(&both, &["region:sg".to_string()], false));
         assert!(!site_is_visible(&both, &["role:edge".to_string()], true));
     }
+    /// Scope selection is independent of who owns the site: `all` covers any
+    /// site, `selected` covers only assigned rows, and a legacy binding covers
+    /// its one site.
+    #[test]
+    fn agent_scope_selects_sites_without_an_owner() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let assigned: HashSet<Uuid> = [a].into_iter().collect();
+
+        // all: every site, including a site created by another user.
+        assert!(scope_allows_site("all", None, None, a));
+        assert!(scope_allows_site("all", None, None, b));
+        // selected: only the assignment rows.
+        assert!(scope_allows_site("selected", None, Some(&assigned), a));
+        assert!(!scope_allows_site("selected", None, Some(&assigned), b));
+        // selected with an empty assignment set is idle.
+        assert!(!scope_allows_site(
+            "selected",
+            None,
+            Some(&HashSet::new()),
+            a
+        ));
+        // Legacy single binding: exactly that site.
+        assert!(scope_allows_site("all", Some(a), None, a));
+        assert!(!scope_allows_site("all", Some(a), None, b));
+        // A stale binding on a selected agent does not widen its scope.
+        assert!(!scope_allows_site("selected", Some(b), Some(&assigned), b));
+    }
+
     use pingwaf_proto::control_plane::{RuleBundle, SslConfig};
 
     fn bundle(acme: bool) -> SiteConfig {

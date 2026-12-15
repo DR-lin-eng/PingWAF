@@ -1384,25 +1384,32 @@ key. An explicitly configured secret always wins.
 
 ### Assigning sites to an agent
 
-By default an agent receives every site owned by its API key — the legacy
-behaviour, and the highest-memory mode. On a multi-site fleet, narrow it:
+By default an agent receives every site in the deployment — the highest-memory
+mode. On a multi-site fleet, narrow it:
 
 ```
 Agents → [agent] → Manage sites
 ```
 
-- **All sites** — the default; the agent carries every site its key owner has
-  and terminates TLS for all of them.
-- **Selected sites** — only the checked sites are pushed. The rule bundle,
-  certificate set and per-site caches then scale with the selection instead of
-  the whole account; an empty selection leaves the agent idle until assigned.
+- **All sites** — the default; the agent carries every site in the deployment
+  and terminates TLS for all of them. Sites with `target_tags` are the
+  exception: they still follow tag matching and only reach agents carrying a
+  matching tag.
+- **Selected sites** — only the checked sites are pushed (plus any
+  tag-targeted site matching the agent's tags). The rule bundle, certificate
+  set and per-site caches then scale with the selection instead of the whole
+  deployment; an empty selection leaves the agent idle until assigned.
   The selection is also the set of sites this node **terminates TLS** for:
   a site that is not selected presents no certificate on this node. The picker
   shows each site's HTTPS state (self-signed / trusted / pending) next to the
   checkbox, and the summary line counts the self-signed ones.
 
-The assignment is validated against the API key's owner and takes effect
-immediately for a connected agent; an offline node receives it on reconnect.
+Delivery is bound to the agent, not to the account that created the site:
+administrators may assign any site to any agent, and a site created by any
+console user is delivered to every all-scope agent. `sites.user_id` still
+controls which sites a non-admin console account can see; it no longer affects
+agent delivery. The assignment takes effect immediately for a connected agent;
+an offline node receives it on reconnect.
 The same setting is available as `PUT /api/v1/agents/{id}/sites`, and from the
 other direction: a site's **SSL** page lists every agent, shows which ones
 serve the site and toggles the assignment in place. The same card selects the

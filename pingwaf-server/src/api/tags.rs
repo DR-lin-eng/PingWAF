@@ -10,13 +10,13 @@ use std::collections::BTreeMap;
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::EntityTrait;
 use serde::Serialize;
 
 use crate::api::error::ApiError;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
-use crate::models::{agent, api_key, site};
+use crate::models::{agent, site};
 
 #[derive(Debug, Serialize)]
 pub struct TagSummary {
@@ -44,36 +44,50 @@ async fn list_tags(
 ) -> Result<Json<TagList>, ApiError> {
     let mut counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
 
-    // Agents: an admin sees the fleet, a user sees the nodes of their keys.
-    let agent_filter = if current.is_admin() {
-        None
-    } else {
-        let key_ids: Vec<uuid::Uuid> = api_key::Entity::find()
-            .filter(api_key::Column::UserId.eq(current.id))
-            .all(&state.db)
-            .await?
-            .into_iter()
-            .map(|key| key.id)
-            .collect();
-        Some(key_ids)
-    };
-    let mut agent_query = agent::Entity::find();
-    if let Some(key_ids) = &agent_filter {
-        agent_query =
-            agent_query.filter(agent::Column::ApiKeyId.is_in(key_ids.clone()));
-    }
-    for row in agent_query.all(&state.db).await? {
+    // Sites: admins see every site, everyone else their own.
+    let sites = site::Entity::find().all(&state.db).await?;
+    let owned_sites: Vec<uuid::Uuid> = sites
+        .iter()
+        .filter(|row| current.is_admin() || row.user_id == current.id)
+        .map(|row| row.id)
+        .collect();
+
+    // Agents: an admin sees the fleet; everyone else sees the agents that
+    // serve at least one of their sites (the same visibility the config push
+    // uses, including all-scope and tag-targeted agents).
+    let agents = agent::Entity::find().all(&state.db).await?;
+    let visible_agent_ids: Option<std::collections::HashSet<uuid::Uuid>> =
+        if current.is_admin() {
+            None
+        } else if owned_sites.is_empty() {
+            Some(Default::default())
+        } else {
+            let map = crate::grpc::agent_visible_site_map(&state.db).await?;
+            Some(
+                map.into_iter()
+                    .filter(|(_, ids)| {
+                        ids.iter().any(|id| owned_sites.contains(id))
+                    })
+                    .map(|(agent_id, _)| agent_id)
+                    .collect(),
+            )
+        };
+    for row in agents {
+        if visible_agent_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&row.id))
+        {
+            continue;
+        }
         for tag in row.tags {
             counts.entry(tag).or_default().0 += 1;
         }
     }
 
-    // Sites: admins see every site, everyone else their own.
-    let mut site_query = site::Entity::find();
-    if !current.is_admin() {
-        site_query = site_query.filter(site::Column::UserId.eq(current.id));
-    }
-    for row in site_query.all(&state.db).await? {
+    for row in sites {
+        if !owned_sites.contains(&row.id) {
+            continue;
+        }
         for tag in row.target_tags {
             counts.entry(tag).or_default().1 += 1;
         }

@@ -1920,7 +1920,7 @@
       "removeTitle": "エージェントを削除",
       "removeDescription": "これによりエージェントの登録が解除されます。有効な API キーで再登録できます。",
       "removeSiteNote": "サービス先：{{domain}}",
-      "removeUnassignedNote": "このエージェントは単一サイトにバインドされておらず、オーナーの全サイトにサービスを提供します。",
+      "removeUnassignedNote": "このエージェントは単一サイトにバインドされておらず、デプロイ内のすべてのサイトにサービスを提供します。",
       "removed": "エージェントが削除されました",
       "commandConfirmDescription": "このコマンドをエージェントに送信します。次のハートビート時に実行されます。",
       "commandDelivered": "コマンドが配信されました",
@@ -1974,7 +1974,7 @@
         "tx": "送信",
         "memoryProcessRss": "プロセス RSS"
       },
-      "allSitesHint": "単一サイトにバインドされておらず、オーナーの全サイトに自動同期します",
+      "allSitesHint": "単一サイトにバインドされておらず、デプロイ内のすべてのサイトに自動同期します",
       "hostMemory": "ホストメモリ容量",
       "command_flush_logs": "ログをフラッシュ",
       "flushResult": "通知 {{delivered}}、オフライン {{offline}}",
@@ -1987,7 +1987,7 @@
       "siteScope": "サイト範囲",
       "siteScopeAll": "すべてのサイト",
       "siteScopeSelected": "選択したサイト",
-      "siteScopeAllHint": "このノードは API キーの所有者が持つすべてのサイトを受信し、それらの TLS を終端します。ルールバンドルが最大で、メモリ使用量も最も多くなります。",
+      "siteScopeAllHint": "このノードはデプロイ内のすべてのサイト（タグ対象のサイトはタグ一致に従います）を受信し、それらの TLS を終端します。ルールバンドルが最大で、メモリ使用量も最も多くなります。",
       "siteScopeSelectedHint": "選択したサイトのみをこのノードに配信します。ルールバンドルが小さくメモリも減り、しかも選択したサイトだけがこのノードで HTTPS 提供されます。未選択のサイトはこのノードで証明書を提示しません。",
       "siteScopeEmptyHint": "サイトが選択されていません。サイトを割り当てるまで、このエージェントはサイト設定を受信しません。",
       "manageSites": "サイトを管理",
@@ -3681,7 +3681,7 @@
     "regex_replace_path": "パス正規表現置換",
     "set_query_param": "クエリ設定",
     "remove_query_param": "クエリ削除",
-      "redirect": "リダイレクト（301/302/307/308）",
+    "redirect": "リダイレクト（301/302/307/308）",
     "replace_body": "本文置換"
   },
   "components": {

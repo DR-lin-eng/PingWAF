@@ -1278,7 +1278,11 @@ export interface Agent {
   id: string
   site_id: string | null
   site_domain: string | null
-  /** `all` = every site owned by the API key; `selected` = `site_ids`. */
+  /**
+   * `all` = every site in the deployment (tag-targeted sites still follow
+   * their tags); `selected` = the sites in `site_ids`. Delivery is bound to
+   * the agent, never to the site's creator.
+   */
   site_scope: 'all' | 'selected'
   /**
    * Whether the agent may run ACME issuance and receive DNS provider

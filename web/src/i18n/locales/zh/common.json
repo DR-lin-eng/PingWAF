@@ -1920,7 +1920,7 @@
       "removeTitle": "移除节点",
       "removeDescription": "这将取消节点注册。节点可使用有效的 API 密钥重新注册。",
       "removeSiteNote": "服务于：{{domain}}",
-      "removeUnassignedNote": "此节点未单独绑定站点，服务于属主账号的全部站点。",
+      "removeUnassignedNote": "此节点未单独绑定站点，服务于部署内的全部站点。",
       "removed": "节点已移除",
       "commandConfirmDescription": "向节点发送此命令，将在下次心跳时执行。",
       "commandDelivered": "命令已送达",
@@ -1974,7 +1974,7 @@
         "tx": "发送",
         "memoryProcessRss": "进程 RSS"
       },
-      "allSitesHint": "未单独绑定站点，自动同步属主账号全部站点的配置",
+      "allSitesHint": "未单独绑定站点，自动同步部署内全部站点的配置",
       "hostMemory": "主机内存容量",
       "command_flush_logs": "刷新日志",
       "flushResult": "已通知 {{delivered}}，离线 {{offline}}",
@@ -1987,7 +1987,7 @@
       "siteScope": "站点范围",
       "siteScopeAll": "全部站点",
       "siteScopeSelected": "指定站点",
-      "siteScopeAllHint": "该节点接收 API Key 所属用户的全部站点配置，并为这些站点终结 TLS。规则包最大、内存占用最高。",
+      "siteScopeAllHint": "该节点接收部署内的全部站点配置（带标签目标的站点仍按标签匹配），并为这些站点终结 TLS。规则包最大、内存占用最高。",
       "siteScopeSelectedHint": "只向该节点下发选中的站点：规则包更小、内存更低；并且只有选中的站点会由该节点提供 HTTPS。未选中的站点不会在该节点出示证书。",
       "siteScopeEmptyHint": "未选择任何站点：该 Agent 在分配站点前不会收到站点配置。",
       "manageSites": "管理站点",
@@ -3690,7 +3690,7 @@
     "regex_replace_path": "正则替换路径",
     "set_query_param": "设置查询参数",
     "remove_query_param": "移除查询参数",
-      "redirect": "跳转（301/302/307/308）",
+    "redirect": "跳转（301/302/307/308）",
     "replace_body": "替换正文"
   },
   "components": {

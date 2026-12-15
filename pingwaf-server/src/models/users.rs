@@ -20,9 +20,22 @@ pub mod role {
     /// Read-only auditor: may inspect every resource but never mutate.
     pub const AUDITOR: &str = "auditor";
     pub const VIEWER: &str = "viewer";
+    /// Hidden service principal that owns machine credentials (the all-in-one
+    /// bootstrap key and agent-enrollment keys). It cannot sign in to the
+    /// console and is never assignable through the user/OIDC APIs.
+    pub const SYSTEM: &str = "system";
 
+    /// Console roles: the only roles a person can hold or an OIDC mapping can
+    /// assign.
     pub fn is_valid(role: &str) -> bool {
         matches!(role, ADMIN | AUDITOR | VIEWER)
+    }
+
+    /// Roles an API key owner may carry. `system` is accepted here only so
+    /// machine credentials can authenticate; console login keeps using
+    /// [`is_valid`].
+    pub fn is_principal(role: &str) -> bool {
+        is_valid(role) || role == SYSTEM
     }
 }
 
@@ -106,5 +119,24 @@ pub mod permission {
 
     pub fn is_valid(permission: &str) -> bool {
         matches!(permission, AGENT | READ | WRITE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::role;
+
+    #[test]
+    fn system_role_is_a_principal_but_not_a_console_role() {
+        assert!(role::is_valid(role::ADMIN));
+        assert!(role::is_valid(role::AUDITOR));
+        assert!(role::is_valid(role::VIEWER));
+        assert!(!role::is_valid(role::SYSTEM));
+
+        assert!(role::is_principal(role::ADMIN));
+        assert!(role::is_principal(role::AUDITOR));
+        assert!(role::is_principal(role::VIEWER));
+        assert!(role::is_principal(role::SYSTEM));
+        assert!(!role::is_principal("unknown"));
     }
 }

@@ -1920,7 +1920,7 @@
       "removeTitle": "Remove agent",
       "removeDescription": "This will deregister the agent. It can re-register with a valid API key.",
       "removeSiteNote": "Serving: {{domain}}",
-      "removeUnassignedNote": "This agent is not bound to a single site and serves every site of its owner.",
+      "removeUnassignedNote": "This agent is not bound to a single site and serves every site in this deployment.",
       "removed": "Agent removed",
       "commandConfirmDescription": "Send this command to the agent. It will be executed on next heartbeat.",
       "commandDelivered": "Command delivered",
@@ -1974,7 +1974,7 @@
         "tx": "Transmit",
         "memoryProcessRss": "Process RSS"
       },
-      "allSitesHint": "Not bound to a single site; automatically serves every site of its owner",
+      "allSitesHint": "Not bound to a single site; automatically serves every site in this deployment",
       "hostMemory": "Host memory capacity",
       "command_flush_logs": "Flush logs",
       "flushResult": "Notified {{delivered}}, offline {{offline}}",
@@ -1987,7 +1987,7 @@
       "siteScope": "Site scope",
       "siteScopeAll": "All sites",
       "siteScopeSelected": "Selected sites",
-      "siteScopeAllHint": "The node receives every site owned by its API key and terminates TLS for all of them. Largest rule bundle and highest memory use.",
+      "siteScopeAllHint": "The node receives every site in this deployment (tag-targeted sites still follow their tags) and terminates TLS for all of them. Largest rule bundle and highest memory use.",
       "siteScopeSelectedHint": "Only the selected sites are pushed to this node: smaller rule bundle, lower memory — and only those sites are served over HTTPS by this node. Unselected sites present no certificate here.",
       "siteScopeEmptyHint": "No sites selected: this agent will receive no site configuration until you assign one.",
       "manageSites": "Manage sites",
@@ -3690,7 +3690,7 @@
     "regex_replace_path": "Regex replace path",
     "set_query_param": "Set query param",
     "remove_query_param": "Remove query param",
-      "redirect": "Redirect (301/302/307/308)",
+    "redirect": "Redirect (301/302/307/308)",
     "replace_body": "Replace body"
   },
   "components": {

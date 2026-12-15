@@ -23,10 +23,7 @@ use axum::routing::get;
 use axum::Json;
 use axum::Router;
 use chrono::{DateTime, Utc};
-use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect,
-};
+use sea_orm::{DatabaseConnection, EntityTrait, QueryOrder};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -35,7 +32,7 @@ use crate::api::error::ApiError;
 use crate::api::state::AppState;
 use crate::auth::AdminUser;
 use crate::grpc::registry::{AgentRegistry, HeartbeatMetrics};
-use crate::models::{agent, agent_sites, api_key, control_plane_boot, site};
+use crate::models::{agent, control_plane_boot};
 
 /// `GET /api/v1/system/metrics` — process/host CPU and memory snapshots.
 #[derive(Debug, Serialize)]
@@ -223,9 +220,9 @@ pub struct AgentNode {
     /// RSS of the agent process itself, in bytes. `None` = never reported
     /// (an agent build older than the field), not zero.
     pub process_rss_bytes: Option<u64>,
-    /// Sites this agent serves: `1` for a bound agent, and for a global
-    /// (unbound) agent every site of its API key's owner — the same
-    /// visibility the config push uses.
+    /// Sites this agent serves: `1` for a bound agent, every site in the
+    /// deployment for an all-scope agent, and the shared visibility count for
+    /// selected/tag-targeted agents — the same predicate the config push uses.
     pub sites: u64,
     /// Version the agent reported at registration, e.g. `0.32.22`. `None` =
     /// never reported.
@@ -689,111 +686,23 @@ fn gauge_to_u64(value: f64) -> Option<u64> {
 
 /// How many sites each agent serves.
 ///
-/// A bound agent serves exactly its own site. An unbound ("global") agent
-/// serves every site of its API key's owner — `agent_visible_site_ids` in the
-/// config push applies the same rule, so the number here is what that agent
-/// actually receives, not a fleet-wide total.
-///
-/// Only the owners that matter are loaded, and only as a tally: the per-owner
-/// figure comes from [`site_count_query`], not from counting rows in memory.
+/// Uses the shared visibility predicate: `all` counts every site in the
+/// deployment, `selected` counts its assignments, and tag-targeted sites are
+/// counted only for agents whose tags match. The per-agent count is computed
+/// from one snapshot rather than re-reading sites per agent.
 async fn agent_site_counts(
     db: &DatabaseConnection,
     rows: &[agent::Model],
 ) -> Result<HashMap<Uuid, u64>, ApiError> {
-    // The common single-tenant fleet has no unbound agent at all: answer from
-    // the binding and skip both queries.
-    if rows.iter().all(|row| row.site_id.is_some()) {
-        return Ok(rows.iter().map(|row| (row.id, 1)).collect());
-    }
-
-    // Aggregated by the database: one row per *owner*, never one row per site.
-    // `/system/nodes` is polled every 15s, so shipping every `sites.user_id`
-    // just to count them here was a full column scan per poll.
-    let per_owner: HashMap<Uuid, u64> = site_count_query()
-        .into_tuple::<(Uuid, i64)>()
-        .all(db)
-        .await?
-        .into_iter()
-        .filter_map(|(owner, count)| {
-            // COUNT(*) is non-negative; a negative reading means a corrupt row
-            // set, so it counts as "no sites" instead of wrapping to ~1.8e19.
-            u64::try_from(count).ok().map(|count| (owner, count))
-        })
-        .collect();
-
-    let selected_ids: Vec<Uuid> = rows
-        .iter()
-        .filter(|row| row.site_scope == "selected")
-        .map(|row| row.id)
-        .collect();
-    let per_agent: HashMap<Uuid, u64> = if selected_ids.is_empty() {
-        HashMap::new()
-    } else {
-        let mut counts: HashMap<Uuid, u64> = HashMap::new();
-        for assignment in agent_sites::Entity::find()
-            .filter(agent_sites::Column::AgentId.is_in(selected_ids))
-            .all(db)
-            .await?
-        {
-            *counts.entry(assignment.agent_id).or_default() += 1;
-        }
-        counts
-    };
-
-    let key_ids: Vec<Uuid> = rows
-        .iter()
-        .filter(|row| row.site_scope != "selected" && row.site_id.is_none())
-        .filter_map(|row| row.api_key_id)
-        .collect();
-    let owner_of_key: HashMap<Uuid, Uuid> = if key_ids.is_empty() {
-        HashMap::new()
-    } else {
-        api_key::Entity::find()
-            .filter(api_key::Column::Id.is_in(key_ids))
-            .select_only()
-            .column(api_key::Column::Id)
-            .column(api_key::Column::UserId)
-            .into_tuple()
-            .all(db)
-            .await?
-            .into_iter()
-            .collect()
-    };
-
+    let visible = crate::grpc::agent_visible_site_map(db).await?;
     Ok(rows
         .iter()
         .map(|row| {
-            let count = if row.site_scope == "selected" {
-                per_agent.get(&row.id).copied().unwrap_or(0)
-            } else {
-                match row.site_id {
-                    Some(_) => 1,
-                    // An unbound agent whose key is gone owns nothing: the row
-                    // is still listed, its site count is honestly zero.
-                    None => row
-                        .api_key_id
-                        .and_then(|key_id| owner_of_key.get(&key_id).copied())
-                        .and_then(|owner| per_owner.get(&owner).copied())
-                        .unwrap_or(0),
-                }
-            };
+            let count =
+                visible.get(&row.id).map_or(0, |sites| sites.len() as u64);
             (row.id, count)
         })
         .collect())
-}
-
-/// `SELECT user_id, COUNT(*) FROM sites GROUP BY user_id`.
-///
-/// Extracted so the statement can be asserted without a database: the
-/// regression this guards against (projecting every `sites.user_id` and
-/// tallying in memory) is visible in the SQL, and it is the difference between
-/// one row per owner and one row per site on every poll of `/system/nodes`.
-fn site_count_query() -> sea_orm::Select<site::Entity> {
-    site::Entity::find()
-        .select_only()
-        .column(site::Column::UserId)
-        .column_as(site::Column::Id.count(), "site_count")
-        .group_by(site::Column::UserId)
 }
 
 /// Reads a column the query always produces.
@@ -1445,40 +1354,6 @@ mod tests {
             LATEST_SAMPLES_SQL.matches('$').count(),
             1,
             "{LATEST_SAMPLES_SQL}"
-        );
-    }
-
-    /// M5: the per-owner site tally is one aggregate row per owner. Reading
-    /// every `sites.user_id` and counting in memory is what this replaces, and
-    /// the difference is visible in the statement SeaORM builds.
-    #[test]
-    fn site_counts_are_grouped_by_owner() {
-        use sea_orm::{DbBackend, QueryTrait};
-
-        let sql = site_count_query().build(DbBackend::Postgres).sql;
-        assert!(
-            sql.contains("GROUP BY \"sites\".\"user_id\""),
-            "the tally is grouped in the database: {sql}"
-        );
-        assert!(
-            sql.contains("COUNT("),
-            "the figure is an aggregate, not a row count: {sql}"
-        );
-        assert!(
-            sql.contains("FROM \"sites\""),
-            "the aggregate reads the sites table: {sql}"
-        );
-        // Nothing but the owner and its tally may be selected: an extra column
-        // would mean rows come back one per site again.
-        let projection = sql
-            .split_once("SELECT ")
-            .and_then(|(_, rest)| rest.split_once(" FROM "))
-            .map(|(cols, _)| cols)
-            .expect("a SELECT … FROM statement");
-        assert_eq!(
-            projection.matches(',').count(),
-            1,
-            "exactly two selected columns (user_id, count): {sql}"
         );
     }
 }
