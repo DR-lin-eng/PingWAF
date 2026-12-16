@@ -44,17 +44,17 @@ export function AdminAuthPage() {
         ]}
       />
       {tab === 'users' && (
-        <div className="max-w-4xl">
+        <div className="space-y-4">
           <UsersAdminCard />
         </div>
       )}
       {tab === 'providers' && (
-        <div className="max-w-4xl">
+        <div className="space-y-4">
           <ConsoleOidcProvidersCard canWrite={canWrite} />
         </div>
       )}
       {tab === 'policy' && (
-        <div className="max-w-4xl">
+        <div className="space-y-4">
           <ConsoleLoginPolicyCard />
         </div>
       )}

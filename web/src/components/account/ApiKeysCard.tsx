@@ -105,7 +105,6 @@ export function ApiKeysCard({ canWrite }: { canWrite: boolean }) {
       {
         key: 'creator',
         header: t('pages.settings.keyCreator'),
-        width: '1%',
         cell: (k) =>
           k.is_system ? (
             <Badge tone="info" size="sm">
@@ -120,7 +119,6 @@ export function ApiKeysCard({ canWrite }: { canWrite: boolean }) {
       {
         key: 'permissions',
         header: t('pages.settings.permissions'),
-        width: '1%',
         cell: (k) => (
           <div className="flex flex-wrap gap-1">
             {(k.permissions ?? []).map((p) => (
@@ -135,7 +133,6 @@ export function ApiKeysCard({ canWrite }: { canWrite: boolean }) {
         key: 'expires_at',
         header: t('pages.settings.expires'),
         accessor: (k) => k.expires_at ?? '',
-        width: '1%',
         cell: (k) =>
           k.expires_at ? (
             <span
@@ -154,7 +151,6 @@ export function ApiKeysCard({ canWrite }: { canWrite: boolean }) {
         key: 'last_used_at',
         header: t('pages.settings.lastUsed'),
         accessor: (k) => k.last_used_at ?? '',
-        width: '1%',
         cell: (k) => (
           <span className="text-[13px] text-fg-subtle">
             {k.last_used_at ? formatRelative(k.last_used_at) : t('pages.settings.neverUsed')}
@@ -166,7 +162,6 @@ export function ApiKeysCard({ canWrite }: { canWrite: boolean }) {
         header: t('pages.settings.created'),
         accessor: (k) => k.created_at,
         sortable: true,
-        width: '1%',
         cell: (k) => (
           <span className="text-[13px] text-fg-subtle">{formatDateTime(k.created_at)}</span>
         ),
@@ -175,7 +170,6 @@ export function ApiKeysCard({ canWrite }: { canWrite: boolean }) {
         key: 'row-actions',
         header: '',
         align: 'right',
-        width: '1%',
         cell: (k) => (
           <Button
             size="icon"

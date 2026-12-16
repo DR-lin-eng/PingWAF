@@ -177,7 +177,6 @@ export function UsersAdminCard() {
       {
         key: 'auth_source',
         header: t('pages.consoleAuth.tabUsers'),
-        width: '1%',
         cell: (u) => (
           <div className="flex flex-wrap items-center gap-1">
             <Badge tone={u.auth_source === 'oidc' ? 'info' : 'neutral'}>
@@ -194,7 +193,6 @@ export function UsersAdminCard() {
       {
         key: 'role',
         header: t('pages.account.users.role'),
-        width: '1%',
         cell: (u) => (
           <Badge tone={u.role === 'admin' ? 'brand' : u.role === 'auditor' ? 'info' : 'neutral'}>
             {t(`user.role.${u.role}`, u.role)}
@@ -204,7 +202,6 @@ export function UsersAdminCard() {
       {
         key: 'status',
         header: t('pages.account.users.colStatus'),
-        width: '1%',
         cell: (u) =>
           u.disabled ? (
             <Badge tone="danger">{t('pages.account.users.disabled')}</Badge>
@@ -216,10 +213,9 @@ export function UsersAdminCard() {
         key: 'last_login',
         header: t('pages.account.users.colLastLogin'),
         accessor: (u) => u.last_login_at ?? '',
-        width: '1%',
         cell: (u) =>
           u.last_login_at ? (
-            <div className="text-right">
+            <div className="min-w-0">
               <p className="text-[13px] text-fg-subtle">{formatDateTime(u.last_login_at)}</p>
               {u.last_login_ip && (
                 <p className="pw-mono text-xs text-fg-subtle">{u.last_login_ip}</p>
@@ -236,7 +232,6 @@ export function UsersAdminCard() {
         header: t('pages.settings.created'),
         accessor: (u) => u.created_at,
         sortable: true,
-        width: '1%',
         cell: (u) => (
           <span className="text-[13px] text-fg-subtle">{formatDateTime(u.created_at)}</span>
         ),
@@ -245,7 +240,6 @@ export function UsersAdminCard() {
         key: 'row-actions',
         header: '',
         align: 'right',
-        width: '1%',
         cell: (u) => (
           <div className="flex items-center justify-end gap-1">
             <Button

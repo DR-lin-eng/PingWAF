@@ -13,7 +13,7 @@ export function ApiKeysPage() {
         title={t('pages.apiKeys.title')}
         description={t('pages.apiKeys.description')}
       />
-      <div className="max-w-4xl">
+      <div className="space-y-4">
         <ApiKeysCard canWrite={canWrite} />
       </div>
     </div>
