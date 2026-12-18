@@ -10,6 +10,8 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+## [PingWAF 0.33.39] — 2026-12-18
+
 ### Fixed
 
 - **Forward all cookies when an HTTP/2 client splits the `Cookie` header.**
