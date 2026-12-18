@@ -2002,6 +2002,11 @@ impl ProxyHttp for Server {
         defer!(debug!(target: LOG_TARGET, "<-- early request filter"););
 
         self.initialize_context(session, ctx);
+        // HTTP/2 clients may split one cookie jar across several `Cookie`
+        // fields (RFC 9113 §8.2.3). Normalize it once at ingress so WAF
+        // rules, cache keys, logs and the upstream request all see the same
+        // complete jar instead of only the first or last field.
+        pingap_core::merge_cookie_headers(session.req_header_mut());
         // Counted before any routing, so the totals cover requests that
         // match no location, the admin endpoints, ACME challenges and the
         // metrics endpoint itself.
@@ -2301,6 +2306,9 @@ impl ProxyHttp for Server {
         debug!(target: LOG_TARGET, "--> upstream request filter");
         defer!(debug!(target: LOG_TARGET, "<-- upstream request filter"););
         set_append_proxy_headers(session, ctx, upstream_response);
+        // Defensive repeat: custom proxy headers or a plugin may have added
+        // another `Cookie` field after ingress normalization.
+        pingap_core::merge_cookie_headers(upstream_response);
         // Record what the client asked for *before* touching the header: the
         // response path needs both facts (was the encoding the proxy's own
         // request, and can the client decode it) to know whether it owes the
@@ -4469,6 +4477,122 @@ value = 'proxy_set_headers = ["name:value"]'
             assert_eq!(generated.status, prebuilt.status);
             assert_eq!(generated.headers, prebuilt.headers);
         }
+    }
+
+    /// An HTTP/2 client may split its cookie jar across several `Cookie`
+    /// fields. By the time a request reaches an HTTP/1.1 origin it must be a
+    /// single field, otherwise servers that read only one field (Apache/PHP)
+    /// silently lose the rest of the jar (issue #163).
+    #[tokio::test]
+    async fn test_upstream_request_filter_merges_cookie_fields() {
+        let server = new_server();
+        let (mut session, _client) =
+            new_duplex_session("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                .await;
+        let mut upstream = RequestHeader::build("GET", b"/", None).unwrap();
+        upstream
+            .append_header(
+                "Cookie",
+                "wordpress_test_cookie=WP%20Cookie%20check",
+            )
+            .unwrap();
+        upstream
+            .append_header(
+                "Cookie",
+                "wordpress_logged_in_x=abc; wp-settings-1=1",
+            )
+            .unwrap();
+        upstream
+            .append_header("Cookie", "__pingwaf_clearance=signed-token")
+            .unwrap();
+        let mut ctx = Ctx::default();
+
+        server
+            .upstream_request_filter(&mut session, &mut upstream, &mut ctx)
+            .await
+            .unwrap();
+
+        let values: Vec<_> = upstream
+            .headers
+            .get_all("cookie")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            vec![
+                "wordpress_test_cookie=WP%20Cookie%20check; \
+                 wordpress_logged_in_x=abc; wp-settings-1=1; \
+                 __pingwaf_clearance=signed-token"
+            ],
+            values
+        );
+    }
+
+    /// The ingress pass normalizes before WAF/cache/log consumers run; the
+    /// upstream pass is a defensive repeat for headers added by plugins or
+    /// `proxy_add_headers`.
+    #[tokio::test]
+    async fn test_early_request_filter_merges_cookie_fields_before_plugins() {
+        let server = new_server();
+        let (mut session, _client) = new_duplex_session(
+            "GET / HTTP/1.1\r\nHost: example.com\r\n\
+             Cookie: app_id=12345\r\n\
+             Cookie: session_id=98765; __pingwaf_clearance=tok\r\n\r\n",
+        )
+        .await;
+        let mut ctx = Ctx::default();
+
+        server
+            .early_request_filter(&mut session, &mut ctx)
+            .await
+            .unwrap();
+
+        let values: Vec<_> = session
+            .req_header()
+            .headers
+            .get_all("cookie")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            vec!["app_id=12345; session_id=98765; __pingwaf_clearance=tok"],
+            values
+        );
+    }
+
+    /// A custom `proxy_add_headers` rule that appends a Cookie field must
+    /// still leave exactly one Cookie field on the upstream request.
+    #[tokio::test]
+    async fn test_upstream_request_filter_merges_added_cookie_header() {
+        let toml = TEST_TOML.replace(
+            "proxy_add_headers = [\"name:value\"]",
+            "proxy_add_headers = [\"Cookie:extra=1\"]",
+        );
+        let server = new_server_from(&toml, None);
+        let (mut session, _client) =
+            new_duplex_session("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                .await;
+        let mut upstream = RequestHeader::build("GET", b"/", None).unwrap();
+        upstream.append_header("Cookie", "a=1").unwrap();
+        upstream.append_header("Cookie", "b=2").unwrap();
+        let mut ctx = Ctx::default();
+        ctx.upstream.location_instance = server
+            .location_provider
+            .get("lo")
+            .map(|location| location as Arc<dyn LocationInstance>);
+
+        server
+            .upstream_request_filter(&mut session, &mut upstream, &mut ctx)
+            .await
+            .unwrap();
+
+        let values: Vec<_> = upstream
+            .headers
+            .get_all("cookie")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(vec!["a=1; b=2; extra=1"], values);
     }
 
     /// The connection is dead or stuck: nothing is written (the mock has no

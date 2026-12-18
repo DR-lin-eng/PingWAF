@@ -10,6 +10,17 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Forward all cookies when an HTTP/2 client splits the `Cookie` header.**
+  The proxy now combines multiple `Cookie` request fields into one `"; "`-joined
+  field at ingress and again before contacting the upstream, as RFC 9113
+  §8.2.3 requires. Previously each field was forwarded as a separate
+  `Cookie:` line, so origins that read only one field (such as Apache/PHP)
+  received only one part of the jar — breaking WordPress logins and other
+  cookie-based sessions. WAF rules, cache keys, logs and `http.cookie`
+  conditions now also see the complete jar. This fixes issue #163.
+
 ## [PingWAF 0.33.38] — 2026-12-15
 
 ### Changed
@@ -8638,4 +8649,3 @@ The first PingWAF release line. Version numbering continues from `pingap`
 
 - Version 0.6.1 - ([55287d9](https://github.com/vicanso/pingap/commit/55287d9e5fbe68053fc8100ebaf29c855925b8d1))
 - Adjust meta size - ([d0c8e10](https://github.com/vicanso/pingap/commit/d0c8e10fc34da363252de4d01fc7a80aaea4b4d0))
-

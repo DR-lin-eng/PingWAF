@@ -1012,6 +1012,58 @@ pub fn get_cookie_value<'a>(
     find_cookie(&joined, cookie_name).map(|value| Cow::Owned(value.to_string()))
 }
 
+/// Merges multiple `Cookie` request header fields into one field.
+///
+/// RFC 9113 §8.2.3 lets an HTTP/2 client split its cookie jar across several
+/// `Cookie` fields and requires an intermediary to combine them, using `"; "`
+/// as the separator, before forwarding the request. Forwarding the fields as
+/// separate HTTP/1.1 header lines makes origin servers that read only one
+/// field (Apache/PHP, for example) silently lose the rest of the jar; this
+/// was reported as issue #163.
+///
+/// The values are concatenated in wire order and kept byte-for-byte:
+/// duplicate cookie names, ordering, `=`, `|`, percent escapes and quoted
+/// values are all preserved. A single field (the common HTTP/1.1 case) is
+/// left untouched and allocates nothing.
+pub fn merge_cookie_headers(req_header: &mut RequestHeader) {
+    let joined = {
+        let mut values = req_header.headers.get_all("cookie").iter();
+        let Some(first) = values.next() else {
+            return;
+        };
+        let Some(second) = values.next() else {
+            return;
+        };
+        let mut joined = Vec::with_capacity(
+            first.as_bytes().len() + second.as_bytes().len() + 2,
+        );
+        for value in [first, second].into_iter().chain(values) {
+            let bytes = value.as_bytes();
+            if bytes.is_empty() {
+                continue;
+            }
+            if !joined.is_empty() {
+                joined.extend_from_slice(b"; ");
+            }
+            joined.extend_from_slice(bytes);
+        }
+        joined
+    };
+    if joined.is_empty() {
+        // Every field was empty: there is no cookie jar left to forward.
+        req_header.remove_header("cookie");
+        return;
+    }
+    let Ok(merged) = HeaderValue::from_bytes(&joined) else {
+        // The input values were already valid HeaderValues, so this should
+        // not happen; leave the original fields intact rather than drop them.
+        return;
+    };
+    // `insert_header` replaces every existing field under the same name
+    // (case-insensitively), leaving exactly one merged `Cookie` line.
+    let _ = req_header.insert_header(header::COOKIE, merged);
+}
+
 /// First `name=value` pair in one `Cookie` field whose name is `cookie_name`.
 fn find_cookie<'a>(field: &'a str, cookie_name: &str) -> Option<&'a str> {
     field.split(';').find_map(|item| {
@@ -2406,6 +2458,107 @@ mod tests {
         req.append_header("Cookie", "k=first").unwrap();
         req.append_header("Cookie", "k=second").unwrap();
         assert_eq!(get_cookie_value(&req, "k").as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn test_merge_cookie_headers_preserves_a_single_field() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.insert_header(
+            "Cookie",
+            "wordpress_test_cookie=WP%20Cookie%20check",
+        )
+        .unwrap();
+        merge_cookie_headers(&mut req);
+        let values: Vec<_> = req
+            .headers
+            .get_all("cookie")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(vec!["wordpress_test_cookie=WP%20Cookie%20check"], values);
+    }
+
+    #[test]
+    fn test_merge_cookie_headers_joins_fields_in_wire_order() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header("Cookie", "app_id=12345; preferences=A=1|B=1")
+            .unwrap();
+        req.append_header("cookie", "session_id=98765").unwrap();
+        req.append_header("COOKIE", "__pingwaf_clearance=signed-token")
+            .unwrap();
+
+        merge_cookie_headers(&mut req);
+
+        let values: Vec<_> = req
+            .headers
+            .get_all("cookie")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            vec![
+                "app_id=12345; preferences=A=1|B=1; session_id=98765; \
+                 __pingwaf_clearance=signed-token"
+            ],
+            values
+        );
+        // The merged value is what cookie lookups see.
+        assert_eq!(
+            get_cookie_value(&req, "__pingwaf_clearance").as_deref(),
+            Some("signed-token")
+        );
+    }
+
+    #[test]
+    fn test_merge_cookie_headers_keeps_duplicates_and_raw_bytes() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header("Cookie", "k=first; quoted=\"a b\"; empty=")
+            .unwrap();
+        req.append_header("Cookie", "k=second; encoded=a%20b; odd=%C3%A9")
+            .unwrap();
+
+        merge_cookie_headers(&mut req);
+
+        let values: Vec<_> = req
+            .headers
+            .get_all("cookie")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            vec![
+                "k=first; quoted=\"a b\"; empty=; k=second; encoded=a%20b; \
+                 odd=%C3%A9"
+            ],
+            values
+        );
+        assert_eq!(get_cookie_value(&req, "k").as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn test_merge_cookie_headers_skips_empty_fields_and_preserves_non_utf8() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header("Cookie", "").unwrap();
+        req.append_header(
+            "Cookie",
+            HeaderValue::from_bytes(b"raw=\xff").unwrap(),
+        )
+        .unwrap();
+        req.append_header("Cookie", "tail=1").unwrap();
+
+        merge_cookie_headers(&mut req);
+
+        let values: Vec<_> = req.headers.get_all("cookie").iter().collect();
+        assert_eq!(1, values.len());
+        assert_eq!(b"raw=\xff; tail=1", values[0].as_bytes());
+
+        // All fields empty: the cookie header is removed rather than left as
+        // several empty fields or a meaningless separator.
+        let mut empty = RequestHeader::build("GET", b"/", None).unwrap();
+        empty.append_header("Cookie", "").unwrap();
+        empty.append_header("Cookie", "").unwrap();
+        merge_cookie_headers(&mut empty);
+        assert_eq!(0, empty.headers.get_all("cookie").iter().count());
     }
 
     #[test]
