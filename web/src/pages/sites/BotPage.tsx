@@ -20,10 +20,11 @@ import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { Select } from '@/components/ui/Select'
 import { Switch } from '@/components/ui/Switch'
+import { TagInput } from '@/components/ui/MultiSelect'
 import { Badge } from '@/components/ui/Badge'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
-import { botApi, botKeys, defaultBotConfig, COMMON_KNOWN_BOTS } from '@/api/bot'
+import { botApi, botKeys, COMMON_KNOWN_BOTS } from '@/api/bot'
 import {
   aiCrawlApi,
   aiCrawlKeys,
@@ -61,14 +62,21 @@ export function BotPage() {
     enabled: Boolean(siteId),
   })
 
+  const samples = useQuery({
+    queryKey: [...botKeys.all(siteId), 'samples'],
+    queryFn: () => botApi.samples(siteId),
+    enabled: !!configQuery.data?.enabled && !!configQuery.data.tls_fingerprint,
+    refetchInterval: 30_000,
+  })
+
   // Enabled groups offered as verified-bot networks; the server validates
   // global/linkage on save, the selector is only a convenience.
   const groupsQuery = useQuery({
-    queryKey: ipGroupKeys.list({ enabled: true }),
-    queryFn: () => ipGroupsApi.list({ enabled: true, page_size: 100 }),
+    queryKey: [...ipGroupKeys.all, 'site', siteId],
+    queryFn: () => ipGroupsApi.listForSite(siteId),
     enabled: Boolean(siteId),
   })
-  const ipGroups = groupsQuery.data?.items ?? []
+  const ipGroups = groupsQuery.data ?? []
 
   // Seed the form from the query (render-phase reset on new data / first
   // failure), so nothing flashes stale values on the first paint.
@@ -80,10 +88,11 @@ export function BotPage() {
   if (!sync || sync.config !== serverConfig || sync.failed !== loadFailed) {
     setSync({ config: serverConfig, failed: loadFailed })
     if (serverConfig) {
-      setConfig(serverConfig)
+      setConfig({ ...serverConfig, automation_exceptions: serverConfig.automation_exceptions ?? [],
+        blocked_tls_fingerprints: serverConfig.blocked_tls_fingerprints ?? [] })
       setDirty(false)
     } else if (loadFailed) {
-      setConfig(defaultBotConfig(siteId))
+      setConfig(null)
     }
   }
 
@@ -97,12 +106,18 @@ export function BotPage() {
       botApi.update(siteId, {
         enabled: payload.enabled,
         ua_analysis: payload.ua_analysis,
+        js_detection: payload.js_detection,
+        tls_fingerprint: payload.tls_fingerprint,
+        behavioral_analysis: payload.behavioral_analysis,
+        blocked_tls_fingerprints: payload.blocked_tls_fingerprints,
+        automation_exceptions: payload.automation_exceptions,
         action: payload.action,
         known_bots_whitelist: payload.known_bots_whitelist,
         ip_verification_enabled: payload.ip_verification_enabled,
-        verified_ip_group_id: payload.verified_ip_group_id,
+        verified_ip_group_id: payload.verified_ip_group_id ?? '',
         dns_verification_enabled: payload.dns_verification_enabled,
       }),
+    onError: (error) => toast.error(error.message),
     onSuccess: (saved) => {
       setConfig(saved)
       setDirty(false)
@@ -207,28 +222,46 @@ export function BotPage() {
                 <MethodToggle
                   icon={<Fingerprint weight="duotone" className="h-4 w-4" />}
                   checked={config.js_detection}
-                  disabled
-                  comingSoon
+                  disabled={!canWrite || !config.enabled}
+                  onChange={(js_detection) => patch({ js_detection })}
                   label={t('pages.bot.jsDetection')}
                   description={t('pages.bot.jsDetectionHint')}
                 />
                 <MethodToggle
                   icon={<Brain weight="duotone" className="h-4 w-4" />}
                   checked={config.tls_fingerprint}
-                  disabled
-                  comingSoon
+                  disabled={!canWrite || !config.enabled}
+                  onChange={(tls_fingerprint) => patch({ tls_fingerprint })}
                   label={t('pages.bot.tlsFingerprinting')}
                   description={t('pages.bot.tlsFingerprintingHint')}
                 />
                 <MethodToggle
                   icon={<UserFocus weight="duotone" className="h-4 w-4" />}
                   checked={config.behavioral_analysis}
-                  disabled
-                  comingSoon
+                  disabled={!canWrite || !config.enabled}
+                  onChange={(behavioral_analysis) => patch({ behavioral_analysis })}
                   label={t('pages.bot.behavioralAnalysis')}
                   description={t('pages.bot.behavioralAnalysisHint')}
                 />
               </div>
+              {config.tls_fingerprint && (
+                <div className="space-y-2">
+                <TagInput
+                  label={t('pages.bot.digests')}
+                  hint={t('pages.bot.digestHint')}
+                  value={config.blocked_tls_fingerprints}
+                  max={256}
+                  className="[&_span]:max-w-full [&_span]:break-all"
+                  disabled={!canWrite || !config.enabled}
+                  onChange={(blocked_tls_fingerprints) => patch({ blocked_tls_fingerprints })}
+                />
+                <details className="text-xs text-fg-subtle">
+                  <summary className="cursor-pointer">{t('pages.bot.sampleTitle')}</summary>
+                  <p className="mt-2">{t('pages.bot.sampleHint')}</p>
+                  {samples.data?.map(value => <code key={value} className="mt-1 block select-all break-all">{value}</code>)}
+                </details>
+                </div>
+              )}
               <Select
                 label={t('pages.bot.action')}
                 value={config.action}
@@ -239,6 +272,46 @@ export function BotPage() {
                 onChange={(e) => patch({ action: e.target.value })}
               />
             </CardBody>
+          </Card>
+
+          <Card>
+            <CardHeader
+              title={t('pages.bot.nodes')}
+              description={t('pages.bot.nodeHint')}
+              action={canWrite && (
+                <Button size="sm" variant="secondary" disabled={config.automation_exceptions.length >= 64}
+                  onClick={() => patch({ automation_exceptions: [...config.automation_exceptions, {
+                    cidr: '', method: 'POST', path: '', skip_cc: false,
+                  }] })}>
+                  <Plus className="h-4 w-4" />{t('pages.bot.addNode')}
+                </Button>
+              )}
+            />
+            {config.automation_exceptions.length > 0 && (
+              <CardBody className="flex flex-col gap-4">
+                {config.automation_exceptions.map((rule, index, rules) => {
+                  const update = (fields: Partial<typeof rule>) =>
+                    patch({ automation_exceptions: rules.map((old, i) => i === index ? { ...old, ...fields } : old) })
+                  return (
+                    <div key={index} className="grid items-end gap-3 rounded-lg border border-line p-3 sm:grid-cols-2 xl:grid-cols-[1fr_7rem_1.3fr_auto_auto]">
+                      <Input label={t('pages.bot.source')} value={rule.cidr} disabled={!canWrite}
+                        placeholder="192.0.2.1/32" onChange={(e) => update({ cidr: e.target.value })} />
+                      <Select label={t('pages.bot.method')} value={rule.method} disabled={!canWrite}
+                        options={['GET', 'POST', 'PUT', 'PATCH', 'HEAD'].map(value => ({value, label: value}))}
+                        onChange={(e) => update({ method: e.target.value })} />
+                      <Input label={t('pages.bot.path')} value={rule.path} disabled={!canWrite}
+                        placeholder="/api/node/report" onChange={(e) => update({ path: e.target.value })} />
+                      <Switch className="pb-2" label={t('pages.bot.skipCc')} disabled={!canWrite}
+                        checked={rule.skip_cc} onCheckedChange={(skip_cc) => update({ skip_cc })} />
+                      {canWrite && <Button variant="ghost" aria-label={t('common.delete')}
+                        onClick={() => patch({ automation_exceptions: rules.filter((_, i) => i !== index) })}>
+                        <X className="h-4 w-4" />
+                      </Button>}
+                    </div>
+                  )
+                })}
+              </CardBody>
+            )}
           </Card>
 
           <Card>
@@ -870,41 +943,26 @@ function MethodToggle({
   onChange,
   label,
   description,
-  comingSoon = false,
 }: {
   icon: ReactNode
   checked: boolean
   disabled?: boolean
-  onChange?: (v: boolean) => void
+  onChange: (v: boolean) => void
   label: string
   description: string
-  comingSoon?: boolean
 }) {
-  const { t } = useTranslation()
   return (
     <div className="flex items-start gap-3 rounded-lg border border-line bg-recessed/40 p-3">
       <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-brand-soft text-fg-brand-strong">
         {icon}
       </span>
-      {comingSoon ? (
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <p className="text-sm font-medium text-fg-strong">{label}</p>
-            <Badge tone="neutral" size="sm">
-              {t('pages.bot.comingSoon')}
-            </Badge>
-          </div>
-          <p className="mt-0.5 text-xs text-fg-subtle">{description}</p>
-        </div>
-      ) : (
-        <Switch
-          checked={checked}
-          disabled={disabled}
-          onCheckedChange={onChange}
-          label={label}
-          description={description}
-        />
-      )}
+      <Switch
+        checked={checked}
+        disabled={disabled}
+        onCheckedChange={onChange}
+        label={label}
+        description={description}
+      />
     </div>
   )
 }

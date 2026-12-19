@@ -9,7 +9,9 @@ import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { SkeletonRows } from '@/components/ui/Skeleton'
 import { useToast } from '@/components/ui/Toast'
-import { Table, type Column } from '@/components/ui/Table'
+import { BlockedCards } from '@/components/waf/BlockedCards'
+import { Pagination } from '@/components/ui/Pagination'
+import { Table, type Column, type TableSort } from '@/components/ui/Table'
 import { ErrorState } from '@/components/ErrorState'
 import { blockedIpsApi, blockedIpKeys } from '@/api/blockedIps'
 import type { BlockedIp } from '@/api/types'
@@ -29,9 +31,12 @@ export function AutoBlockedIpsCard({ siteId }: { siteId: string }) {
   const canWrite = useCanWrite()
   const [pendingUnblock, setPendingUnblock] = useState<BlockedIp | null>(null)
 
+  const [page, setPage] = useState(1)
+  const [sort, setSort] = useState<TableSort>(null)
+  const filters = { site_id: siteId, page, page_size: 25, sort_by: sort?.key, direction: sort?.dir }
   const query = useQuery({
-    queryKey: blockedIpKeys.list(siteId),
-    queryFn: () => blockedIpsApi.list(siteId),
+    queryKey: blockedIpKeys.globalList(filters),
+    queryFn: () => blockedIpsApi.page(filters),
     enabled: Boolean(siteId),
     refetchInterval: 30_000,
   })
@@ -41,6 +46,7 @@ export function AutoBlockedIpsCard({ siteId }: { siteId: string }) {
     onSuccess: (result) => {
       toast.success(t('pages.ipRules.autoBlocked.unblocked'), result.ip)
       setPendingUnblock(null)
+      void queryClient.invalidateQueries({ queryKey: blockedIpKeys.global })
       void queryClient.invalidateQueries({
         queryKey: blockedIpKeys.all(siteId),
       })
@@ -51,7 +57,11 @@ export function AutoBlockedIpsCard({ siteId }: { siteId: string }) {
       ),
   })
 
-  const items = query.data ?? []
+  const items = query.data?.items ?? []
+  if (page > 1 && query.data && !items.length) {
+    const last = Math.max(1, Math.ceil(query.data.total / filters.page_size))
+    if (page > last) setPage(last)
+  }
 
   const columns: Column<BlockedIp>[] = [
     {
@@ -59,21 +69,21 @@ export function AutoBlockedIpsCard({ siteId }: { siteId: string }) {
       header: t('pages.ipRules.autoBlocked.ip'),
       accessor: (r) => r.ip,
       cell: (r) => (
-        <div className="min-w-0">
-          <p className="pw-mono truncate text-[13px] font-medium text-fg-strong">
-            {r.ip}
+        <div className="min-w-40 max-w-80">
+          <p className="pw-mono break-all text-[13px] font-medium text-fg-strong">
+            {r.ip} {r.kind === 'cidr' && <Badge tone="warning">CIDR</Badge>}
           </p>
           {r.reason && (
-            <p className="line-clamp-1 text-xs text-fg-subtle">{r.reason}</p>
+            <p title={r.reason} className="line-clamp-2 break-all text-xs text-fg-subtle">{r.reason}</p>
           )}
         </div>
       ),
     },
     {
+      sortable: true,
       key: 'attack_count',
       header: t('pages.ipRules.autoBlocked.attacks'),
       accessor: (r) => r.attack_count,
-      sortable: true,
       width: '1%',
       nowrap: true,
       cell: (r) => (
@@ -81,10 +91,10 @@ export function AutoBlockedIpsCard({ siteId }: { siteId: string }) {
       ),
     },
     {
+      sortable: true,
       key: 'last_attack_at',
       header: t('pages.ipRules.autoBlocked.lastAttack'),
       accessor: (r) => r.last_attack_at ?? '',
-      sortable: true,
       width: '1%',
       nowrap: true,
       cell: (r) =>
@@ -100,6 +110,7 @@ export function AutoBlockedIpsCard({ siteId }: { siteId: string }) {
         ),
     },
     {
+      sortable: true,
       key: 'expires_at',
       header: t('pages.ipRules.autoBlocked.expiresAt'),
       accessor: (r) => r.expires_at ?? '',
@@ -169,12 +180,20 @@ export function AutoBlockedIpsCard({ siteId }: { siteId: string }) {
             description={t('pages.ipRules.autoBlocked.emptyDescription')}
           />
         ) : (
+          <>
+          <div className="p-3 md:hidden">
+            <BlockedCards items={items} canWrite={canWrite} busy={unblock.isPending} unblock={setPendingUnblock} />
+          </div>
           <Table
+            className="hidden md:block"
+            serverSort={{ value: sort, onChange: (next) => { setSort(next); setPage(1) } }}
             columns={columns}
             data={items}
             rowKey={(r) => r.ip}
             dense
           />
+          <Pagination page={page} total={query.data?.total ?? 0} pageSize={25} onChange={setPage} />
+          </>
         )}
       </CardBody>
 

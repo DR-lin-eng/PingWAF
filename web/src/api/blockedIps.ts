@@ -1,11 +1,21 @@
 import { apiClient } from './client'
 import type {
+  Page,
   BlockedIp,
   GlobalBlockedIp,
   ManualBlockIpRequest,
   ManualBlockIpResponse,
   UnblockIpResponse,
 } from './types'
+
+type BlockPageParams = {
+  site_id?: string
+  ip?: string
+  page: number
+  page_size: number
+  sort_by?: string
+  direction?: 'asc' | 'desc'
+}
 
 /**
  * Auto-blocked IPs — `/api/v1/sites/{siteId}/blocked-ips`.
@@ -18,6 +28,9 @@ import type {
 export const blockedIpsApi = {
   list: (siteId: string) =>
     apiClient.get<BlockedIp[]>(`/sites/${siteId}/blocked-ips`),
+
+  page: (params: BlockPageParams) =>
+    apiClient.get<Page<GlobalBlockedIp>>('/blocked-ips/page', { query: params }),
 
   unblock: (siteId: string, ip: string) =>
     apiClient.post<UnblockIpResponse>(

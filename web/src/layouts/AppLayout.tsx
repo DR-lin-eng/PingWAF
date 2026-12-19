@@ -38,8 +38,11 @@ const langLabels: Record<string, string> = {
 // Map the first path segment(s) to a translation key for breadcrumbs.
 const crumbKeys: Record<string, string> = {
   dashboard: 'pages.dashboard.title',
+  defense: 'nav.defense',
   sites: 'pages.sites.title',
   security: 'nav.security',
+  protection: 'pages.protection.title',
+  access: 'pages.accessControl.title',
   waf: 'pages.waf.title',
   'rate-limiting': 'pages.rateLimiting.title',
   bot: 'pages.bot.title',

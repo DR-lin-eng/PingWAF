@@ -11,6 +11,9 @@ import type { BotConfig, UpdateBotRequest } from './types'
 export const botApi = {
   get: (siteId: string) => apiClient.get<BotConfig>(`/sites/${siteId}/bot-protection`),
 
+  samples: (siteId: string) =>
+    apiClient.get<string[]>('/sites/' + siteId + '/bot-protection/tls-samples'),
+
   update: (siteId: string, data: UpdateBotRequest) =>
     apiClient.put<BotConfig>(`/sites/${siteId}/bot-protection`, data),
 }
@@ -22,7 +25,9 @@ export function defaultBotConfig(siteId: string): BotConfig {
     site_id: siteId,
     enabled: false,
     ua_analysis: true,
-    js_detection: true,
+    js_detection: false,
+    automation_exceptions: [],
+    blocked_tls_fingerprints: [],
     tls_fingerprint: false,
     behavioral_analysis: false,
     action: 'challenge',

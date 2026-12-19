@@ -9,6 +9,8 @@ import {
   ShieldCheck,
   Warning,
 } from '@phosphor-icons/react'
+import { AdaptiveCcPanel } from './AdaptiveCcPanel'
+import { validAdaptive } from './adaptive'
 import { Card, CardBody, CardHeader } from '@/components/ui/Card'
 import { useRegisterUnsaved } from '@/hooks/useUnsavedGuard'
 import { Button } from '@/components/ui/Button'
@@ -277,10 +279,10 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
   if (!sync || sync.config !== serverConfig || sync.failed !== loadFailed) {
     setSync({ config: serverConfig, failed: loadFailed })
     if (serverConfig) {
-      setConfig(serverConfig)
+      setConfig({ ...defaultChallengeConfig(), ...serverConfig })
       setDirty(false)
     } else if (loadFailed) {
-      setConfig(defaultChallengeConfig())
+      setConfig(null)
     }
   }
 
@@ -297,6 +299,10 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
     mutationFn: (payload: ChallengeConfig) =>
       challengeApi.update(siteId, {
         enabled: payload.enabled,
+        adaptive_enabled: payload.adaptive_enabled,
+        adaptive_min_rps: payload.adaptive_min_rps,
+        adaptive_latency_ms: payload.adaptive_latency_ms,
+        adaptive_error_percent: payload.adaptive_error_percent,
         default_level: payload.default_level,
         clearance_duration_secs: payload.clearance_duration_secs,
         rate_threshold: payload.rate_threshold,
@@ -308,6 +314,7 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
         issue_limit_per_min: payload.issue_limit_per_min,
         verify_limit_per_min: payload.verify_limit_per_min,
       }),
+    onError: (error) => toast.error(error.message),
     onSuccess: (saved) => {
       setConfig(saved)
       setDirty(false)
@@ -362,6 +369,7 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
                         !dirty ||
                         save.isPending ||
                         exemptPathsIssue !== null ||
+                        !validAdaptive(config) ||
                         powIssue !== null
                       }
                       loading={save.isPending}
@@ -428,6 +436,8 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
               </div>
             </CardBody>
           </Card>
+
+          <AdaptiveCcPanel siteId={siteId} config={config} patch={patch} canWrite={canWrite} />
 
           <Card>
             <CardHeader

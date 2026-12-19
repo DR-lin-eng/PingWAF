@@ -2470,7 +2470,32 @@ export const CHALLENGE_LEVELS: ChallengeLevel[] = [
   'interactive',
 ]
 
+export interface AdaptiveReport {
+  agent_id: string
+  reported_at: string
+  sample: {
+    level: number
+    requests_per_second: number
+    baseline_rps: number
+    origin_latency_ms: number
+    baseline_latency_ms: number
+    hot_route_percent: number
+    origin_samples: number
+    seeded_from_logs: boolean
+    origin_error_percent: number
+    active_requests: number
+    mitigated: number
+    healthy_windows: number
+    suspicious_percent: number
+    observe: boolean
+  }
+}
+
 export interface ChallengeConfig {
+  adaptive_enabled: boolean
+  adaptive_min_rps: number
+  adaptive_latency_ms: number
+  adaptive_error_percent: number
   enabled: boolean
   under_attack_mode: boolean
   default_level: ChallengeLevel | string
@@ -2759,7 +2784,16 @@ export type BotAction = 'block' | 'challenge' | 'js_challenge' | 'log' | 'allow'
  * the API for compatibility but behave like `challenge`/`log`. */
 export const BOT_ACTIONS: BotAction[] = ['block', 'challenge', 'log']
 
+export interface AutomationException {
+  cidr: string
+  path: string
+  method: string
+  skip_cc: boolean
+}
+
 export interface BotConfig {
+  automation_exceptions: AutomationException[]
+  blocked_tls_fingerprints: string[]
   id: string
   site_id: string
   enabled: boolean
@@ -2785,6 +2819,11 @@ export type UpdateBotRequest = Partial<
     BotConfig,
     | 'enabled'
     | 'ua_analysis'
+    | 'js_detection'
+    | 'tls_fingerprint'
+    | 'behavioral_analysis'
+    | 'blocked_tls_fingerprints'
+    | 'automation_exceptions'
     | 'action'
     | 'known_bots_whitelist'
     | 'ip_verification_enabled'
@@ -2911,6 +2950,7 @@ export type IpGroupAction = 'block' | 'allow'
 export const IP_GROUP_ACTIONS: IpGroupAction[] = ['block', 'allow']
 
 export interface IpGroup {
+  apply_access: boolean
   id: string
   /** Stable identifier used by rate-limit expressions. */
   group_key: string
@@ -2939,6 +2979,7 @@ export interface IpGroupResponse extends IpGroup {
 }
 
 export interface CreateIpGroupRequest {
+  apply_access?: boolean
   name: string
   description?: string | null
   ip_ranges: string[]

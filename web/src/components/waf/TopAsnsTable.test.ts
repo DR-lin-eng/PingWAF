@@ -24,6 +24,8 @@ describe('ASN ranking wiring', () => {
     // Share denominator: the window's total requests.
     expect(page).toContain('totalRequests={summary?.requests}')
     expect(page).toContain("t('pages.traffic.topAsns')")
+    expect(page).toContain('to="/settings#geo-databases"')
+    expect(page).toContain('canManageDatabases = useCanWrite()')
   })
 
   it('comes from the shared traffic fan-out, scoped and range-aware', () => {
