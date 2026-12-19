@@ -62,10 +62,10 @@ const features = {
       points: [
         "JavaScript 5-second shield, proof of work and interactive challenges.",
         "Clearance cookies are HMAC-signed, so a pass cannot be forged or replayed elsewhere.",
-        "Verified-bot allow lists and known-browser pass-through keep crawlers and monitoring working.",
+        "Reporting exceptions require an exact source, method and path. They never grant general WAF access.",
         "Challenges apply per site, so a strict policy on one hostname does not affect another.",
       ],
-      note: "TLS fingerprinting and behavioural analysis are on the roadmap.",
+      note: "Each site can combine JavaScript verification, direct OpenSSL ClientHello fingerprints and short-window behavior checks.",
       scene: {
         id: "bot",
         caption: "Bot policy, verified bots and challenge actions per site.",

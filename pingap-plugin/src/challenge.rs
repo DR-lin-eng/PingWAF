@@ -163,17 +163,9 @@ fn generate_nonce() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// Only sweep the challenge map above this many outstanding entries.
-const PENDING_CHALLENGE_GC_THRESHOLD: usize = 1024;
-
-/// Hard ceiling on outstanding challenges. The TTL alone is not a bound:
-/// under a unique-URL flood (every request gets a fresh challenge and never
-/// verifies) the map would hold `QPS x 300s` entries, each carrying an
-/// attacker-controlled path/query (1k rps at 1KB ≈ 300MB). Past the ceiling
-/// the challenge is still issued (the nonce reaches the client) but not
-/// remembered — verification then fails closed and the client retries,
-/// which is the same outcome as an expired challenge.
-const PENDING_CHALLENGE_MAX_ENTRIES: usize = 2048;
+/// Full queues return a short 429 instead of serving a challenge that
+/// cannot be verified. The byte budget also limits retained long URLs.
+const PENDING_CHALLENGE_MAX_ENTRIES: usize = 8192;
 
 /// The request path/query is attacker-controlled. A challenge flood with
 /// unique long URLs must not turn the pending map into an unbounded string
@@ -198,23 +190,37 @@ fn pending_bytes(entry: &PendingChallenge) -> usize {
         + std::mem::size_of::<PendingChallenge>()
 }
 
+static PENDING_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static LAST_PENDING_SWEEP: AtomicU64 = AtomicU64::new(0);
+static LAST_PRESSURE_SWEEP: AtomicU64 = AtomicU64::new(0);
+
 fn account_pending_removed(entry: &PendingChallenge) {
-    PENDING_CHALLENGE_BYTES
-        .fetch_sub(entry.bytes, std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::Ordering::Relaxed;
+    PENDING_COUNT.fetch_sub(1, Relaxed);
+    PENDING_CHALLENGE_BYTES.fetch_sub(entry.bytes, Relaxed);
+}
+
+fn sweep_due(last: &AtomicU64, now: i64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = now.max(0) as u64;
+    let old = last.load(Relaxed);
+    now.saturating_sub(old) >= 5
+        && last.compare_exchange(old, now, Relaxed, Relaxed).is_ok()
 }
 
 fn sweep_pending(now: i64) {
-    PENDING_CHALLENGES
-        .retain(|_, v| now.saturating_sub(v.created_at) < PENDING_TTL_SECS);
-    // Recompute rather than trying to track every retain callback. This runs
-    // only on the throttled GC path, not per request.
-    let after: usize = PENDING_CHALLENGES.iter().map(|entry| entry.bytes).sum();
-    PENDING_CHALLENGE_BYTES.store(after, std::sync::atomic::Ordering::Relaxed);
+    if !sweep_due(&LAST_PENDING_SWEEP, now) {
+        return;
+    }
+    PENDING_CHALLENGES.retain(|_, entry| {
+        let keep = now.saturating_sub(entry.created_at) < PENDING_TTL_SECS;
+        if !keep {
+            account_pending_removed(entry);
+        }
+        keep
+    });
 }
-
-/// Throttle for the O(N) TTL sweeps: every Nth insert does the scan.
-static GC_TICK: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
 
 /// Record a freshly issued challenge, opportunistically dropping stale ones.
 pub(crate) fn store_pending(
@@ -224,23 +230,12 @@ pub(crate) fn store_pending(
     client_ip: &str,
     user_agent: &str,
     difficulty: u32,
-) -> String {
+) -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
     let now = now_secs();
-    // Opportunistic garbage collection so the map cannot grow without bound.
-    // Under a challenge flood (unauthenticated traffic) a per-request full
-    // scan is itself a CPU amplifier: once over the threshold, sweep only
-    // every 64th insert. The TTL sweep still bounds the map, it just stops
-    // costing O(N) on every request (2026-10-18 audit H2).
-    if PENDING_CHALLENGES.len() > PENDING_CHALLENGE_GC_THRESHOLD
-        && GC_TICK
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .is_multiple_of(64)
-    {
-        sweep_pending(now);
-    }
-    if PENDING_CHALLENGES.len() >= PENDING_CHALLENGE_MAX_ENTRIES {
-        // Reached the hard ceiling: issue the nonce without remembering it.
-        return generate_nonce();
+    sweep_pending(now);
+    if PENDING_COUNT.load(Relaxed) >= PENDING_CHALLENGE_MAX_ENTRIES {
+        return None;
     }
     let original_url = if original_url.len() > PENDING_CHALLENGE_MAX_URL_BYTES {
         "/".to_string()
@@ -259,20 +254,28 @@ pub(crate) fn store_pending(
         bytes: 0,
     };
     let bytes = pending_bytes(&entry);
-    let current =
-        PENDING_CHALLENGE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
-    if current.saturating_add(bytes) > PENDING_CHALLENGE_MAX_BYTES {
-        // Bound the map even when URLs are short: issue a nonce without a
-        // pending record; verification fails closed (the client retries).
-        return nonce;
+    let dashmap::mapref::entry::Entry::Vacant(slot) =
+        PENDING_CHALLENGES.entry(request_id.to_owned())
+    else {
+        return None;
+    };
+    PENDING_COUNT
+        .try_update(Relaxed, Relaxed, |n| {
+            (n < PENDING_CHALLENGE_MAX_ENTRIES).then_some(n + 1)
+        })
+        .ok()?;
+    if PENDING_CHALLENGE_BYTES
+        .try_update(Relaxed, Relaxed, |n| {
+            n.checked_add(bytes)
+                .filter(|sum| *sum <= PENDING_CHALLENGE_MAX_BYTES)
+        })
+        .is_err()
+    {
+        PENDING_COUNT.fetch_sub(1, Relaxed);
+        return None;
     }
-    PENDING_CHALLENGES.insert(
-        request_id.to_string(),
-        Arc::new(PendingChallenge { bytes, ..entry }),
-    );
-    PENDING_CHALLENGE_BYTES
-        .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-    nonce
+    slot.insert(Arc::new(PendingChallenge { bytes, ..entry }));
+    Some(nonce)
 }
 
 /// Look up a pending challenge without consuming it.
@@ -407,14 +410,16 @@ pub(crate) fn build_challenge_response(
     difficulty: u32,
     kind: ChallengeKind,
 ) -> HttpResponse {
-    let nonce = store_pending(
+    let Some(nonce) = store_pending(
         request_id,
         site_id,
         original_url,
         client_ip,
         user_agent,
         difficulty,
-    );
+    ) else {
+        return rate_limit_page(request_id, "verification queue busy", 5);
+    };
     let params = ChallengePageParams {
         request_id: request_id.to_string(),
         challenge_nonce: nonce,
@@ -732,11 +737,6 @@ pub(crate) fn rate_limit_page(
 // Per-IP fixed-window rate counter
 // ─────────────────────────────────────────────────────────────
 
-struct RateWindow {
-    count: u32,
-    window_start: i64,
-}
-
 // ─────────────────────────────────────────────────────────────
 // Per-site decision engines (control-plane mode)
 // ─────────────────────────────────────────────────────────────
@@ -861,11 +861,7 @@ fn note_verification(
 /// like the pending-challenge sweep: a full scan per request would be a CPU
 /// amplifier under the flood this exists to survive.
 fn sweep_pressure(now: i64) {
-    if DIFFICULTY_PRESSURE.len() <= 1024
-        || !GC_TICK
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .is_multiple_of(64)
-    {
+    if !sweep_due(&LAST_PRESSURE_SWEEP, now) {
         return;
     }
     let ttl =
@@ -982,7 +978,7 @@ pub(crate) fn mint_challenge(request: MintRequest<'_>) -> MintOutcome {
         request.request_rate,
         rate_threshold,
     );
-    MintOutcome::Challenge(build_challenge_response(
+    let response = build_challenge_response(
         request.request_id,
         request.original_url,
         request.site_id,
@@ -990,7 +986,12 @@ pub(crate) fn mint_challenge(request: MintRequest<'_>) -> MintOutcome {
         request.user_agent,
         difficulty,
         request.kind,
-    ))
+    );
+    if response.status == StatusCode::TOO_MANY_REQUESTS {
+        MintOutcome::RateLimited(response)
+    } else {
+        MintOutcome::Challenge(response)
+    }
 }
 
 /// Resolves a site's guards from its cached challenge configuration.
@@ -1158,7 +1159,7 @@ pub struct ChallengePlugin {
     /// Sweep gate for the `site_engines` host cache (TTL + hard cap).
     engine_sweep: HostCacheSweep,
     /// Per host+IP request counter used to feed `request_rate` to the engine.
-    rates: DashMap<String, RateWindow>,
+    rates: FixedWindowLimiter,
     /// Guards used when no per-site configuration resolves: standalone mode,
     /// or a request whose site has no challenge settings.
     standalone_limits: ChallengeLimits,
@@ -1174,32 +1175,7 @@ impl ChallengePlugin {
     /// Record a hit for `ip` and return its request count in the current
     /// 60-second window.
     fn record_rate(&self, ip: &str) -> u32 {
-        let now = now_secs();
-        let mut entry =
-            self.rates.entry(ip.to_string()).or_insert(RateWindow {
-                count: 0,
-                window_start: now,
-            });
-        if now.saturating_sub(entry.window_start) >= RATE_WINDOW_SECS {
-            entry.count = 0;
-            entry.window_start = now;
-        }
-        entry.count = entry.count.saturating_add(1);
-        let count = entry.count;
-        drop(entry);
-        // Opportunistic cleanup so the map does not grow unbounded; same
-        // throttle as the challenge map — a per-request full scan would be
-        // a CPU amplifier under many-source traffic (2026-10-18 audit H3).
-        if self.rates.len() > 8192
-            && GC_TICK
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                .is_multiple_of(64)
-        {
-            self.rates.retain(|_, w| {
-                now.saturating_sub(w.window_start) < RATE_WINDOW_SECS * 2
-            });
-        }
-        count
+        self.rates.count(ip, now_secs()).unwrap_or(1)
     }
 
     /// Resolves the decision engine and guards for `host`: the per-site pair
@@ -1209,6 +1185,16 @@ impl ChallengePlugin {
     fn site_challenge(
         &self,
         host: &str,
+    ) -> Option<(Arc<ChallengeEngine>, ChallengeLimits)> {
+        self.site_engine(host, false)
+    }
+
+    /// Verification of an independently issued Bot/WAF challenge still
+    /// needs the site's integrity, TTL and attempt settings when CC is off.
+    fn site_engine(
+        &self,
+        host: &str,
+        verifying: bool,
     ) -> Option<(Arc<ChallengeEngine>, ChallengeLimits)> {
         if PingWafAgent::instance().is_none() {
             return Some((Arc::clone(&self.engine), self.standalone_limits));
@@ -1228,10 +1214,12 @@ impl ChallengePlugin {
             self.site_engines.remove(host);
             return None;
         };
-        let cfg = site_rules
-            .challenge_config
-            .as_ref()
-            .filter(|cfg| cfg.enabled)?;
+        if !verifying && site_rules.observation_mode {
+            return None;
+        }
+        let cfg = site_rules.challenge_config.as_ref().filter(|cfg| {
+            cfg.enabled || (verifying && cfg.clearance_duration_seconds > 0)
+        })?;
 
         let fingerprint = agent.config_hash();
         if let Some(cached) = self.site_engines.get(host)
@@ -1382,7 +1370,7 @@ impl ChallengePlugin {
         // visitor's challenge. The nonce is only consumed once a submission
         // has actually been accepted.
         let (engine, limits) = self
-            .site_challenge(&pending.site_id)
+            .site_engine(&pending.site_id, true)
             .unwrap_or((Arc::clone(&self.engine), self.standalone_limits));
         // Unlike issuance, verification fails closed when the table is full:
         // a full table must not become an unmetered guessing channel. The
@@ -1632,7 +1620,7 @@ impl TryFrom<&PluginConf> for ChallengePlugin {
             standalone_limits,
             site_engines: DashMap::new(),
             engine_sweep: HostCacheSweep::default(),
-            rates: DashMap::new(),
+            rates: FixedWindowLimiter::new(RATE_WINDOW_SECS, 65_536),
         })
     }
 }
@@ -1685,6 +1673,14 @@ impl Plugin for ChallengePlugin {
             return Ok(RequestPluginResult::Skipped);
         }
 
+        if ctx
+            .features
+            .as_ref()
+            .and_then(|f| f.plugin_state.as_ref())
+            .is_some_and(|s| s.contains_key(super::waf::SKIP_CC))
+        {
+            return Ok(RequestPluginResult::Continue);
+        }
         // A path exception that skips the challenge layer exempts this
         // request from the standalone challenge gate too. The fast path is
         // the pending-access entry the WAF stamps when it runs; a missing
@@ -1934,7 +1930,7 @@ pub(crate) mod tests {
             format!("pending-url-{}", uuid::Uuid::new_v4().simple());
         let long_url =
             format!("/{}", "a".repeat(PENDING_CHALLENGE_MAX_URL_BYTES + 16));
-        store_pending(
+        let _ = store_pending(
             &request_id,
             "site-test",
             &long_url,
@@ -2455,6 +2451,7 @@ cookie_secret = "test-secret"
                 max_difficulty: 24,
                 issue_limit_per_minute: 120,
                 verify_limit_per_minute: 300,
+                adaptive_cc: None,
             }),
             vec![proto::PathException {
                 id: "rate-api".to_string(),
@@ -2506,6 +2503,7 @@ cookie_secret = "test-secret"
                 max_difficulty: 24,
                 issue_limit_per_minute: 120,
                 verify_limit_per_minute: 300,
+                adaptive_cc: None,
             }))
             .await;
         let plugin = ChallengePlugin::new(
@@ -2558,6 +2556,7 @@ cookie_secret = "test-secret"
                 max_difficulty: 24,
                 issue_limit_per_minute: 120,
                 verify_limit_per_minute: 300,
+                adaptive_cc: None,
             }))
             .await;
         let plugin = ChallengePlugin::new(
@@ -2828,6 +2827,7 @@ cookie_secret = "test-secret"
             max_difficulty: max,
             issue_limit_per_minute: issue_limit,
             verify_limit_per_minute: verify_limit,
+            adaptive_cc: None,
         }
     }
 
@@ -3041,7 +3041,7 @@ cookie_secret = "test-secret"
         assert_eq!(429, entry.response_status);
         assert_eq!(request_id, entry.request_id);
         assert_eq!(client, entry.client_ip);
-        assert_eq!("example.com", entry.site_id);
+        assert_eq!("site-1", entry.site_id);
     }
 
     /// Adaptive difficulty: repeated verification failures raise the work the

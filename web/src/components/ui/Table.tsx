@@ -31,6 +31,8 @@ export interface Column<T> {
   className?: string
 }
 
+export type TableSort = { key: string; dir: 'asc' | 'desc' } | null
+
 export interface TableProps<T> {
   columns: Column<T>[]
   data: T[]
@@ -40,6 +42,8 @@ export interface TableProps<T> {
   onRowClick?: (row: T) => void
   /** Client-side pagination. Set to 0/undefined to disable. */
   pageSize?: number
+  /** The server sorts the entire set before slicing the requested page. */
+  serverSort?: { value: TableSort; onChange: (next: TableSort) => void }
   className?: string
   dense?: boolean
   /**
@@ -49,8 +53,6 @@ export interface TableProps<T> {
    */
   scrollLabel?: string
 }
-
-type SortDir = 'asc' | 'desc'
 
 const alignClass = {
   left: 'text-left',
@@ -66,12 +68,15 @@ export function Table<T>({
   empty,
   onRowClick,
   pageSize = 0,
+  serverSort,
   className,
   dense = false,
   scrollLabel,
 }: TableProps<T>) {
   const { t } = useTranslation()
-  const [sort, setSort] = useState<{ key: string; dir: SortDir } | null>(null)
+  const [localSort, setSort] = useState<TableSort>(null)
+  const sort = serverSort ? serverSort.value : localSort
+  const remote = !!serverSort
   const [page, setPage] = useState(0)
 
   // Mobile horizontal-scroll hint (UX-08): a table that overflows shows a
@@ -96,7 +101,7 @@ export function Table<T>({
   }, [updateOverflow, data.length, columns.length])
 
   const sorted = useMemo(() => {
-    if (!sort) return data
+    if (remote || !sort) return data
     const col = columns.find((c) => c.key === sort.key)
     if (!col?.accessor) return data
     const copy = [...data]
@@ -114,7 +119,7 @@ export function Table<T>({
       return sort.dir === 'asc' ? as.localeCompare(bs) : bs.localeCompare(as)
     })
     return copy
-  }, [data, sort, columns])
+  }, [data, sort, columns, remote])
 
   const pageCount = pageSize > 0 ? Math.max(1, Math.ceil(sorted.length / pageSize)) : 1
   const safePage = Math.min(page, pageCount - 1)
@@ -123,11 +128,11 @@ export function Table<T>({
 
   const toggleSort = (col: Column<T>) => {
     if (!col.sortable) return
-    setSort((prev) => {
-      if (prev?.key !== col.key) return { key: col.key, dir: 'asc' }
-      if (prev.dir === 'asc') return { key: col.key, dir: 'desc' }
-      return null
-    })
+    const next: TableSort = sort?.key !== col.key
+      ? { key: col.key, dir: 'asc' }
+      : sort.dir === 'asc' ? { key: col.key, dir: 'desc' } : null
+    if (serverSort) serverSort.onChange(next)
+    else setSort(next)
     setPage(0)
   }
 
@@ -163,6 +168,14 @@ export function Table<T>({
                       alignClass[col.align ?? 'left'],
                       col.sortable && 'cursor-pointer select-none hover:text-fg',
                     )}
+                    aria-sort={active ? (sort?.dir === 'asc' ? 'ascending' : 'descending') : undefined}
+                    tabIndex={col.sortable ? 0 : undefined}
+                    onKeyDown={col.sortable ? (event) => {
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault()
+                        toggleSort(col)
+                      }
+                    } : undefined}
                     onClick={() => toggleSort(col)}
                   >
                     <span

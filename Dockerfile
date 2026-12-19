@@ -71,7 +71,6 @@ WORKDIR /app
 #     - 根 Cargo.toml/lock + 全部 25 个成员的 Cargo.toml
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY pingwaf-proto/proto/ pingwaf-proto/proto/
-COPY vendor/ vendor/
 
 # Copy all workspace member Cargo.toml files for dependency resolution
 COPY pingap-core/Cargo.toml pingap-core/
@@ -98,6 +97,7 @@ COPY pingwaf-profiler/Cargo.toml pingwaf-profiler/
 COPY pingwaf-system/Cargo.toml pingwaf-system/
 COPY pingwaf-server/Cargo.toml pingwaf-server/
 COPY pingwaf-agent/Cargo.toml pingwaf-agent/
+COPY pingwaf-tunnel/Cargo.toml pingwaf-tunnel/
 COPY pingwaf-waf/Cargo.toml pingwaf-waf/
 COPY pingwaf-challenge/Cargo.toml pingwaf-challenge/
 
@@ -115,26 +115,28 @@ RUN mkdir -p src && echo "fn main() {}" > src/main.rs \
        pingap-imageoptim pingap-webhook pingwaf-profiler pingwaf-system \
        pingwaf-server \
        pingwaf-agent \
-       pingwaf-waf pingwaf-challenge; do \
+       pingwaf-waf pingwaf-challenge pingwaf-tunnel; do \
        mkdir -p "$dir/src" && echo "" > "$dir/src/lib.rs"; \
     done \
     && for bench_dir in pingap-core pingap-cache pingap-util pingap-location \
        pingap-logger pingap-proxy pingap-upstream; do \
        mkdir -p "$bench_dir/benches" && echo "fn main() {}" > "$bench_dir/benches/bench.rs"; \
     done \
-    && mkdir -p pingwaf-proto/src && echo "" > pingwaf-proto/src/lib.rs
+    && mkdir -p pingwaf-proto/src pingwaf-tunnel/tests \
+    && echo "" > pingwaf-proto/src/lib.rs \
+    && echo "fn main() {}" > pingwaf-tunnel/src/main.rs \
+    && touch pingwaf-tunnel/tests/data_path.rs src/edge_main.rs
 
 # 2d. 依赖预热构建（修复：build.rs 与 proto/ 已前置 COPY，预热现在真正生效）
 #     编译产物留在镜像层中，供 CI type=gha/type=registry 缓存后端正确导出和恢复
 #     保留 `|| true` 因 dummy 源可能触发个别 crate 的编译错误
 RUN cargo build --locked --release --features full || true; \
-    ls target/release/deps/*.rlib >/dev/null 2>&1 \
+    find target -name "*.rlib" -print -quit | grep -q . \
       || { echo "ERROR: dependency warm-up produced no rlib — check build log above" >&2; exit 1; }
 
 # 2e. 拷真实源码（任何源码变化让此层及以下失效，但 2d 的缓存层仍命中）
 COPY src/ src/
 COPY benches/ benches/
-COPY vendor/ vendor/
 # src/plugin/admin.rs embeds dist/ via rust-embed (resolved against the root
 # crate's manifest dir /app), so the folder must exist at compile time.
 COPY dist/ dist/
@@ -162,6 +164,7 @@ COPY pingwaf-profiler/ pingwaf-profiler/
 COPY pingwaf-system/ pingwaf-system/
 COPY pingwaf-server/ pingwaf-server/
 COPY pingwaf-agent/ pingwaf-agent/
+COPY pingwaf-tunnel/ pingwaf-tunnel/
 COPY pingwaf-waf/ pingwaf-waf/
 COPY pingwaf-challenge/ pingwaf-challenge/
 
@@ -171,7 +174,7 @@ COPY --from=frontend-builder /app/web/dist/ web/dist/
 # 2g. 最终构建：touch 使 workspace crate 的 mtime 指纹失效（排除 target/ 避免污染生成代码），
 #     触发 25 个 workspace crate 重编，而第三方 .rlib 从预热层继承、不受影响
 #     （Docker 层叠加：target/ 存在于 2d 预热层的文件系统中，后续 COPY 源码层不会覆盖它）
-RUN find . -path ./target -prune -o -path ./vendor -prune -o -name '*.rs' -print0 | xargs -0 --no-run-if-empty touch \
+RUN find . -path ./target -prune -o -name '*.rs' -print0 | xargs -0 --no-run-if-empty touch \
     && cargo build --locked --release --bin pingwaf --features full
 
 # ─── Stage 3: Runtime（行为契约保持不变）─────────────────────────────────────

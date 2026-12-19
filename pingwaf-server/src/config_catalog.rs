@@ -12,11 +12,13 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 pub const SNAPSHOT_SCHEMA: i64 = 2;
-pub const INSTANCE_SETTING_KEYS: [&str; 4] = [
+pub const INSTANCE_SETTING_KEYS: [&str; 6] = [
     "notification_settings",
     "login_security",
     "passkey_enabled",
     "proxy.client_max_body_size",
+    "geo.asn.auto",
+    "geo.country.auto",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +136,10 @@ pub static SITE_TABLES: &[TableSpec] = &[
     },
     site("rule_groups", 3, "id"),
     site("rules", 4, "id"),
+    TableSpec {
+        secrets: &["source_url"],
+        ..site("rule_subscriptions", 3, "id")
+    },
     site("rate_limit_rules", 3, "id"),
     site("cache_rules", 3, "id"),
     site("site_upstream_pools", 3, "id"),
@@ -555,19 +561,19 @@ mod tests {
 
     #[test]
     fn catalogue_covers_the_confirmed_configuration() {
-        assert_eq!(SITE_TABLES.len(), 26);
+        assert_eq!(SITE_TABLES.len(), 27);
         // log_retention_settings moved from deployment-only to global: the
         // static-asset access-log filter rides inside every rule bundle.
         // tunnel_settings joins the global singletons for the same reason:
         // the limits ride inside every bundle.
         assert_eq!(GLOBAL_TABLES.len(), 6);
         assert_eq!(DEPLOYMENT_ONLY_TABLES.len(), 10);
-        assert_eq!(tables_for(VersionScope::Deployment).len(), 42);
+        assert_eq!(tables_for(VersionScope::Deployment).len(), 43);
         let names: BTreeSet<_> = tables_for(VersionScope::Deployment)
             .into_iter()
             .map(|table| table.name)
             .collect();
-        assert_eq!(names.len(), 42, "table names must be unique");
+        assert_eq!(names.len(), 43, "table names must be unique");
     }
 
     #[test]

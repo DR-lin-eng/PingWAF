@@ -49,6 +49,10 @@ pub struct UpdateChallengeRequest {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub under_attack_mode: Option<bool>,
+    pub adaptive_enabled: Option<bool>,
+    pub adaptive_min_rps: Option<i32>,
+    pub adaptive_latency_ms: Option<i32>,
+    pub adaptive_error_percent: Option<i32>,
     #[serde(default)]
     pub default_level: Option<String>,
     #[serde(default)]
@@ -77,10 +81,22 @@ pub struct UpdateChallengeRequest {
 
 /// Routes contributed to `/api/v1`.
 pub fn routes() -> Router<AppState> {
-    Router::new().route(
-        "/sites/{site_id}/challenge",
-        get(get_challenge).put(update_challenge),
-    )
+    Router::new()
+        .route(
+            "/sites/{site_id}/challenge",
+            get(get_challenge).put(update_challenge),
+        )
+        .route("/sites/{site_id}/challenge/status", get(status))
+}
+
+async fn status(
+    State(state): State<AppState>,
+    current: AuthUser,
+    Path(site_id): Path<String>,
+) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
+    let id = parse_uuid(&site_id, "site id")?;
+    load_site_read(&state.db, id, &current).await?;
+    Ok(Json(state.cache_status.adaptive(id).await))
 }
 
 /// `GET /api/v1/sites/{site_id}/challenge`
@@ -124,6 +140,39 @@ async fn update_challenge(
         if uam {
             active.enabled = Set(true);
         }
+    }
+    if let Some(enabled) = payload.adaptive_enabled {
+        active.adaptive_enabled = Set(enabled);
+    }
+    for (name, value, min, max) in [
+        ("adaptive_min_rps", payload.adaptive_min_rps, 1, 10_000_000),
+        (
+            "adaptive_latency_ms",
+            payload.adaptive_latency_ms,
+            20,
+            60_000,
+        ),
+        (
+            "adaptive_error_percent",
+            payload.adaptive_error_percent,
+            1,
+            100,
+        ),
+    ] {
+        if value.is_some_and(|v| !(min..=max).contains(&v)) {
+            return Err(ApiError::BadRequest(format!(
+                "{name} must be between {min} and {max}"
+            )));
+        }
+    }
+    if let Some(value) = payload.adaptive_min_rps {
+        active.adaptive_min_rps = Set(value);
+    }
+    if let Some(value) = payload.adaptive_latency_ms {
+        active.adaptive_latency_ms = Set(value);
+    }
+    if let Some(value) = payload.adaptive_error_percent {
+        active.adaptive_error_percent = Set(value);
     }
     if let Some(level) = payload.default_level {
         if !challenge_level::is_valid(&level) {
@@ -189,6 +238,76 @@ async fn update_challenge(
     notify_config_changed(&state, id, Some(&current.email)).await;
 
     Ok(Json(updated))
+}
+
+/// Seed only a cold edge. Limit each indexed slice before aggregating.
+pub(crate) async fn historical_baseline(
+    db: &sea_orm::DatabaseConnection,
+    site: Uuid,
+    agent: Uuid,
+) -> Result<pingwaf_proto::CcBaselineReply, sea_orm::DbErr> {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    // Two indexed slices: the same time yesterday and a recent window
+    // that ends ten minutes ago. Do not teach an attack in progress.
+    static PERMITS: tokio::sync::Semaphore =
+        tokio::sync::Semaphore::const_new(2);
+    let Ok(_permit) = PERMITS.try_acquire() else {
+        return Ok(Default::default());
+    };
+    let Some(cfg) = challenge_settings::Entity::find()
+        .filter(challenge_settings::Column::SiteId.eq(site))
+        .filter(challenge_settings::Column::Enabled.eq(true))
+        .filter(challenge_settings::Column::AdaptiveEnabled.eq(true))
+        .one(db)
+        .await?
+    else {
+        return Ok(Default::default());
+    };
+    let sql = r#"
+        WITH samples AS MATERIALIZED (
+          SELECT a.*, min(timestamp) OVER (PARTITION BY w.finish) AS oldest
+          FROM (VALUES (date_trunc('minute',now()) - interval '10 minutes'),
+                       (date_trunc('minute',now()) - interval '1 day')) w(finish)
+          CROSS JOIN LATERAL (
+            SELECT agent_id, timestamp, upstream_status, upstream_latency_ms, status_code
+            FROM access_logs WHERE site_id=$1 AND timestamp < w.finish
+              AND timestamp >= w.finish - interval '15 minutes'
+            ORDER BY timestamp DESC LIMIT 50001
+          ) a
+        ), healthy AS (
+          SELECT count(*)/60.0 AS rate, coalesce(avg(upstream_latency_ms),0) AS latency
+          FROM samples WHERE agent_id=$2 AND timestamp >= date_trunc('minute',oldest) + interval '1 minute'
+          GROUP BY date_trunc('minute',timestamp)
+          HAVING count(*) >= 5 AND
+            count(*) FILTER (WHERE coalesce(upstream_status,status_code) >= 500
+                                   OR status_code IN (403,429))*100 < count(*)*$3
+            AND coalesce(avg(upstream_latency_ms),0) < $4
+        )
+        SELECT count(*) AS minutes,
+            coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY rate::float8),0) AS rps,
+            coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY latency::float8),0) AS latency
+        FROM healthy
+    "#;
+    let row = db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            sql,
+            [
+                site.into(),
+                agent.into(),
+                i64::from(cfg.adaptive_error_percent).into(),
+                cfg.adaptive_latency_ms.into(),
+            ],
+        ))
+        .await?;
+    let Some(row) = row else {
+        return Ok(Default::default());
+    };
+    Ok(pingwaf_proto::CcBaselineReply {
+        minutes: row.try_get::<i64>("", "minutes")? as u32,
+        rps: row.try_get("", "rps")?,
+        latency_ms: row.try_get("", "latency")?,
+    })
 }
 
 /// Smallest proof-of-work difficulty the API accepts. Below this the work is
@@ -297,6 +416,10 @@ async fn find_or_create(
         site_id: Set(site_id),
         enabled: Set(false),
         under_attack_mode: Set(false),
+        adaptive_enabled: Set(false),
+        adaptive_min_rps: Set(30),
+        adaptive_latency_ms: Set(800),
+        adaptive_error_percent: Set(15),
         default_level: Set(challenge_level::NON_INTERACTIVE.to_string()),
         clearance_duration_secs: Set(1800),
         rate_threshold: Set(100),

@@ -3629,6 +3629,26 @@ own window (`access_log_retention_days` of the API protection settings).
 
 ## Analytics
 
+### GET /analytics/defense
+
+Logged requests, edge-filtered requests, challenges, egress bytes and
+distinct IPs per fixed bucket, plus totals for the previous equal-length
+period. `from`, `to` and optional `compare_from` accept RFC 3339. The range
+is between one second and 31 days. `GET /analytics/defense/live` returns
+completed five-second buckets from the last two minutes and up to twelve
+events from the last day. `GET /analytics/defense/sources` adds IP,
+country and protection-layer counts plus seven daily event bins. The three
+routes accept an optional `site_id` and restrict non-admins to owned sites.
+A response marked by the edge counts once even if it matched many rules.
+
+### GET /analytics/defense/live
+
+Returns `from`, `to`, `points` and `events`. Bucket timestamps are milliseconds since the Unix epoch. Divide requests and egress bytes by five to obtain per-second rates.
+
+### GET /analytics/defense/sources
+
+Returns rows of `kind`, `label`, `country` and `count`. Kinds are `ip`, `country`, `day` and `kind` (the protection layer). Rankings are scoped to the requested time range.
+
 ### GET /analytics/summary
 
 Aggregate statistics for a time range.
@@ -3792,11 +3812,11 @@ whose address no database could map all store NULL. A window with no resolved
 network therefore answers `[]`, not an error.
 
 `access_logs.asn` is filled from the AS number the agent reports with each log
-entry (`LogEntry.asn`, field 82). The edge's GeoIP snapshot carries country
-ranges only, so an agent normally reports `0`; the control plane then fills the
-number from a local MaxMind ASN database — see [ASN data source](#asn-data-source).
-Without such a database the column stays NULL and the ranking is empty, which is
-the documented behaviour rather than a guessed value.
+entry (`LogEntry.asn`, field 82). An agent can resolve it from the synced
+GeoLite2-ASN file. For an older agent or a missing entry, the control plane
+tries its local MaxMind ASN database. If neither can resolve the address,
+the column stays NULL. Administrators can open **Settings → IP databases**
+from the ranking. See [ASN data source](#asn-data-source).
 
 ### GET /analytics/top-paths
 
@@ -3866,36 +3886,65 @@ zero.
 
 ## ASN data source
 
-The ASN ranking needs the client's autonomous system number, and the edge's
-embedded GeoIP data does not carry ASN ranges. The control plane therefore
-enriches `access_logs.asn` at ingestion from a **MaxMind ASN database** it
-reads locally: a lookup is a binary search in process memory, so no request
-performs a network call, and nothing is downloaded at runtime.
+Edges resolve country and ASN from in-memory databases. The control plane
+can fill missing ASNs on log ingestion. Administrators manage both through
+**Settings → IP databases**. All paths below are relative to `/api/v1`.
 
-Accepted databases: `GeoLite2-ASN`, `GeoIP2-ISP` and `GeoIP2-Enterprise` (all
-carry `autonomous_system_number`). A country or city database is rejected with
-`400` rather than silently producing an empty ranking.
+| Operation | ASN | Country |
+|---|---|---|
+| Read status | `GET /asn/database` | `GET /country/database` |
+| Set `{"auto_update": true}` | `PUT /asn/database` | `PUT /country/database` |
+| Sync immediately | `POST /asn/database/sync` | `POST /country/database/sync` |
+| Upload multipart `file` | `POST /asn/database` | `POST /country/database` |
+| Remove and pause | `DELETE /asn/database` | `DELETE /country/database` |
+| Read-only override | `PINGWAF_ASN_MMDB` | `PINGWAF_COUNTRY_MMDB` |
 
-**Two ways to install one — pick either:**
+Default updates use [P3TERX/GeoLite.mmdb](https://github.com/P3TERX/GeoLite.mmdb)
+releases at startup and daily, retrying failed checks after an hour. Review
+the [MaxMind GeoLite2 terms](https://www.maxmind.com/en/geolite2/eula).
+The updater validates release asset length, SHA-256, MMDB structure and type
+before atomic replacement. ASN accepts GeoLite2-ASN, GeoIP2-ASN, GeoIP2-ISP
+or GeoIP2-Enterprise. Country accepts MaxMind country or city MMDBs. Both
+limit files to 64 MiB. The login-audit GeoIP source is separate.
 
-| Source | How | Persists across restarts |
-|--------|-----|--------------------------|
-| Upload | `POST /api/v1/asn/database` (administrator) | Yes — written to `/var/lib/pingwaf/asn.mmdb`, the `pingwaf-data` volume of the shipped compose file |
-| Configured path | Set `PINGWAF_ASN_MMDB=/path/to/GeoLite2-ASN.mmdb` (mounted into the container) | Yes, the file is the operator's |
+Automatic files live in `/var/lib/pingwaf/{asn,country}.auto.mmdb`.
+Manual files use `{asn,country}.mmdb` and pin that source until removed.
+Operator paths take precedence and attempts to overwrite them return 409.
+Uploading or deleting pauses updates. A failed refresh keeps the last
+working database. `auto_update`, `manual`, `sha256`, `last_checked`,
+`last_sync_error`, `edges_online` and `edges_synced` accompany the status.
+The counters compare the active digest with authenticated heartbeats.
+`SyncAsset` transports 256 KiB chunks separately from site bundles and the
+agent verifies the digest and file type again before activating a new copy.
+If a download is incomplete, the active version stays in use.
 
-An upload wins over the configured path only in the sense that it writes to
-`PINGWAF_ASN_MMDB` when that variable is set (the upload refuses to write a
-read-only mount with a `500`). With neither, the ranking stays empty.
+### GET /country/database
 
-**Licensing and where to get the file.** MaxMind's GeoLite2 databases are free
-of charge but require a (free) MaxMind account and acceptance of the GeoLite2
-End User License Agreement; the download is licensed under CC BY-SA 4.0 and
-must be attributed to MaxMind. PingWAF does **not** download or redistribute
-the database: the operator fetches it once (`https://www.maxmind.com/en/geolite2/signup`,
-then *Download Databases → GeoLite2 ASN → MaxMind DB binary (.mmdb.gz)*),
-decompresses it, and installs it through one of the two rows above. Re-download
-monthly to pick up reallocated networks; re-upload (or restart) after replacing
-the file.
+Returns the country data source and last update status, using the same fields as the ASN endpoint.
+
+### POST /country/database
+
+Upload a Country or City file in multipart field `file`. The edge uses the country code. Invalid uploads return 400 and leave the previous data active.
+
+### DELETE /country/database
+
+Remove local country data and pause updates. The edge falls back to its embedded country snapshot.
+
+### PUT /country/database
+
+Set `auto_update` to a boolean. A manual source must be removed before starting automatic updates.
+
+### POST /country/database/sync
+
+Refresh the latest verified Country release. A manual or environment-managed database returns 409.
+
+### PUT /asn/database
+
+Set `auto_update` to a boolean. The existing automatic copy stays usable while updates are paused.
+
+### POST /asn/database/sync
+
+Refresh the latest verified ASN release on demand. Failures retain the active database.
 
 ### GET /asn/database
 
@@ -3939,9 +3988,9 @@ curl -X POST https://waf.example.com:9080/api/v1/asn/database \
 
 ### DELETE /asn/database
 
-Remove the uploaded database and clear the in-memory copy; the ranking returns
-to empty. Administrators only. Answers `409` when `PINGWAF_ASN_MMDB` names the
-file — that path belongs to the operator, so delete it on the host instead.
+Remove local copies for the selected type and pause automatic updates.
+The edge removes its copy at its next successful sync. An environment path
+is read-only and returns `409`. Existing logs are retained.
 
 **Response (200):** the status object with `active: false`.
 
@@ -4248,6 +4297,21 @@ Dynamic blocks the edge currently enforces for the site — WAF/rate-limit auto-
 
 `expires_at` is `null` for permanent blocks; `reason` may be `null` for blocks reported by older agents. `kind` is `"single"` for one address and `"cidr"` for a range; the same field appears on every row of the global list (`GET /blocked-ips`).
 
+### GET /blocked-ips/page
+
+The console uses the paged variant with optional `site_id`, `ip`, `page`
+and `page_size`. It returns `{items,total,page,page_size}` with the exact
+total even when a page has just expired. Order by `sort_by` (`blocked_at`
+by default, `expires_at`, `attack_count` or `last_attack_at`) and
+`direction` (`desc` by default or `asc`). Ordering applies across pages,
+with missing timestamps last. Only the two event-based sorts need to
+rank all matching targets against retained history. The original
+array routes remain available. Both fold by site and canonical target.
+Any permanent entry makes the aggregate permanent, otherwise the latest
+expiration wins. CIDRs include matching member IPs. Counts include block
+and challenge events in the retained security history. Agents rotate
+through at most 4096 entries per heartbeat.
+
 ### GET /blocked-ips
 
 The same dynamic blocks across every site, folded per (site, IP) and joined
@@ -4286,7 +4350,10 @@ newest first.
 
 ### POST /blocked-ips/block
 
-Issue a manual dynamic block for a site: a `BlockIp` command goes to every registered agent (queued for offline ones) and mirror rows are written so the dashboard reflects the block immediately; the next heartbeat reconciles any drift. `duration_seconds` of `0` (or omitted) blocks permanently until unblocked. Requires write permission on the site.
+A manual dynamic block goes to each agent serving this site. An offline
+agent receives a queued command. A site without agents returns 409. The
+duration is 0 for permanent or 1 to 31,536,000 seconds, and the reason
+is limited to 500 bytes. Requires write permission on the site.
 
 The `ip` field accepts a single address **or a CIDR range** (e.g. `198.51.100.0/24`, `2001:db8:abcd::/48`). CIDRs are normalised — host bits are truncated (`203.0.113.99/24` is stored as `203.0.113.0/24`) — and re-blocking the same target is idempotent. To keep a fat-fingered network-wide ban from taking the edge down, the mask is capped: **at most /16 for IPv4 and /32 for IPv6**; broader prefixes are rejected with `400` and a message containing `CIDR prefix too broad`.
 
@@ -4337,6 +4404,8 @@ Lift a dynamic block: an `UnblockIp` command goes to every agent still enforcing
 ---
 
 ## IP Groups
+
+The `apply_access` flag controls whether a group enforces its own action. Set it to false for use only by references. The three built-in global allow groups default to reference-only on upgrade.
 
 Named collections of IP ranges, global (`is_global`, applied to all sites) or per-site. Each group carries an `action` of `block` or `allow`, and can subscribe to an external list via `source_url` with a `sync_interval_minutes` refresh interval (`null` = manual sync only).
 
@@ -4869,11 +4938,71 @@ would otherwise silently leave those sites unconfigured. Success returns
 
 ---
 
+## Rule subscriptions
+
+Use `GET` or `POST /sites/{site_id}/rule-subscriptions` to list or add a
+source, `PUT` or `DELETE /sites/{site_id}/rule-subscriptions/{id}` to
+change its policy or unsubscribe, and `POST /sites/{site_id}/rule-subscriptions/{id}/sync`
+to refresh it. Site access controls apply, including write access for
+synchronization. A failed sync returns an error and retains the previous
+document, its checksum and last successful sync time.
+
+```json
+{"kind":"crs","name":"OWASP CRS","mode":"monitor"}
+```
+
+The official stable 4.x minimal archive uses the GitHub release digest.
+Only inbound phases run, with the existing body limits. Every subscribing
+site shares one compiled CRS release per edge. Enable monitoring before
+switching to blocking. Mode `off` pauses this site's use. CRS checks daily
+while active. `rule_count`, `version`, `checksum`, `last_checked_at`,
+`last_synced_at`, `last_error` and online CRS digest counts are returned
+by the list. A cached version can remain available after a site unsubscribes.
+
+```json
+{"kind":"json","name":"Partner checks","source_url":"https://example.org/rules.json","mode":"monitor","auto_update":true,"interval_minutes":1440}
+```
+
+Native feeds require public HTTPS on port 443 without credentials, query,
+fragment or redirects. Supply an array or `{"rules":[...]}`. Each item
+requires a unique `name` and `expression`. Optional `severity` is 1–5
+(default 3), `action` defaults to `block` and can also be `log`, `challenge`
+or `js_challenge`. Remote allows, exceptions and references to IP groups
+are rejected. The limits are eight feeds per site, 200 rules per JSON feed,
+512 KiB downloaded and 128 KiB combined expressions. A policy update
+supplies `mode` (`off`, `monitor`, `block`), `auto_update` and
+`interval_minutes` (60–10080 for JSON, 1440 with updates enabled for CRS).
+Checks run on a five-minute scheduler. The site WAF mode remains authoritative.
+
+### GET /sites/{site_id}/rule-subscriptions
+
+List source policies, sync status, version, checksum and validated native rules for the site.
+
+### POST /sites/{site_id}/rule-subscriptions
+
+Create one source using the JSON or CRS settings above. The first fetch must succeed. Duplicate names or a second CRS subscription return 409.
+
+### PUT /sites/{site_id}/rule-subscriptions/{id}
+
+Save `mode`, `auto_update` and `interval_minutes`. The source is immutable. A replacement can be tested in monitor mode before removing the old subscription.
+
+### POST /sites/{site_id}/rule-subscriptions/{id}/sync
+
+Refresh now and return the validated version. An invalid upstream document returns 502.
+
+### DELETE /sites/{site_id}/rule-subscriptions/{id}
+
+Withdraw just this source from the site and return `{"removed":true}`.
+
 ## Bot Protection
 
 ### GET /sites/{site_id}/bot-protection
 
 Get bot protection settings.
+
+### GET /sites/{site_id}/bot-protection/tls-samples
+
+Returns a JSON array of the latest distinct cipher-list digests for this site. Only reporting edges with direct ClientHello detection enabled supply a value.
 
 ### PUT /sites/{site_id}/bot-protection
 
@@ -4884,6 +5013,13 @@ Update bot protection.
 {
   "enabled": true,
   "ua_analysis": true,
+  "js_detection": false,
+  "tls_fingerprint": false,
+  "behavioral_analysis": false,
+  "blocked_tls_fingerprints": [],
+  "automation_exceptions": [
+    {"cidr":"192.0.2.10/32","method":"POST","path":"/api/node/report","skip_cc":true}
+  ],
   "action": "challenge",
   "known_bots_whitelist": ["Googlebot", "bingbot"],
   "ip_verification_enabled": true,
@@ -4892,7 +5028,20 @@ Update bot protection.
 }
 ```
 
-`action` is `block`, `challenge`, `js_challenge`, `log` or `allow` and is applied to traffic classified as a bot (non-browser user agents). `allow` lets that traffic through without recording an event — the same as bot protection being disabled. `known_bots_whitelist` is a JSON array of case-insensitive User-Agent substrings that always pass.
+Each detector operates independently. `action` accepts `block`, `challenge`,
+`js_challenge`, `log` and `allow`. An unverified HTML navigation alone
+triggers JS verification, never an unconditional block. `allow` disables
+Bot actions. Set `verified_ip_group_id` to an empty string to unlink it.
+`GET /sites/{site_id}/bot-protection/tls-samples` lists recent direct
+OpenSSL cipher-list digests, up to one per reporting edge. At most 256
+64-character hexadecimal SHA-256 digests can be configured. These are
+PingWAF cipher-list digests, distinct from JA3/JA4.
+
+Up to 64 `automation_exceptions` match a non-universal source CIDR or IP,
+an exact unencoded path (512 bytes maximum, excluding the query) and one of
+`GET`, `HEAD`, `POST`, `PUT` or `PATCH`. They skip Bot, plus fixed/adaptive
+CC when `skip_cc` is true. Explicit rate limits, access rules, authentication
+and WAF still apply. Clear a list by sending `[]`.
 
 Beyond the user agent — trivially spoofed — two stronger signals exist.
 `ip_verification_enabled` plus `verified_ip_group_id` treats client IPs inside
@@ -4909,6 +5058,14 @@ action.
 ---
 
 ## Challenge Settings
+
+### GET /sites/{site_id}/challenge/status
+
+The latest per-agent sample includes the agent ID and heartbeat time, level
+(0 normal, 1 observing, 2 targeted protection, 3 overload), QPS, healthy
+baseline, origin latency/errors and sample count, in-flight gauge,
+repetition share, estimated busiest path share and mitigations. An empty
+array means no recent report. History uses five-second windows.
 
 ### GET /sites/{site_id}/challenge
 
@@ -4969,6 +5126,10 @@ plain-text rejection into the unified JSON error envelope with the
 | `under_attack_mode` | Show the under-attack banner; setting it to `true` also forces `enabled` to `true` |
 | `default_level` | `none`, `non_interactive`, `managed` or `interactive`; other values are rejected with `400` |
 | `clearance_duration_secs` | Clearance cookie lifetime, 60–86400 seconds |
+| `adaptive_enabled` | Default false, requires the challenge gate |
+| `adaptive_min_rps` | Per-edge request floor, 1–10000000, default 30 |
+| `adaptive_latency_ms` | Origin latency threshold, 20–60000, default 800 |
+| `adaptive_error_percent` | Origin 5xx threshold, 1–100, default 15 |
 | `rate_threshold` | Requests per window before a challenge is issued, 1–10000000 |
 | `exempt_paths` | Bypass list; see validation rules below |
 | `browser_integrity_check` | Browser fingerprint heuristic |

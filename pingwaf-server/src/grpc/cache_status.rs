@@ -53,6 +53,8 @@ pub struct SiteCacheStatus {
 /// access logs.
 #[derive(Debug, Clone)]
 struct Report {
+    tls_client_hello: Option<String>,
+    adaptive_cc: Option<pingwaf_proto::control_plane::AdaptiveCcStatus>,
     domain: String,
     disk_bytes: u64,
     quota_bytes: u64,
@@ -106,6 +108,13 @@ impl CacheStatusRegistry {
                 agent_id,
                 Report {
                     domain: status.domain.clone(),
+                    adaptive_cc: status.adaptive_cc,
+                    tls_client_hello: (status.tls_client_hello.len() == 64
+                        && status
+                            .tls_client_hello
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit()))
+                    .then(|| status.tls_client_hello.clone()),
                     disk_bytes: status.cache_disk_bytes,
                     quota_bytes: status.cache_quota_bytes,
                     items: status.cache_items,
@@ -118,6 +127,39 @@ impl CacheStatusRegistry {
         if recorded > 0 {
             tracing::debug!(%agent_id, sites = recorded, "recorded cache status");
         }
+    }
+
+    pub async fn tls_samples(&self, site_id: Uuid) -> Vec<String> {
+        let inner = self.inner.read().await;
+        let cutoff = Utc::now() - chrono::Duration::minutes(3);
+        let samples: std::collections::BTreeSet<_> = inner
+            .sites
+            .get(&site_id)
+            .into_iter()
+            .flatten()
+            .filter(|(_, r)| r.reported_at >= cutoff)
+            .filter_map(|(_, r)| r.tls_client_hello.clone())
+            .take(64)
+            .collect();
+        samples.into_iter().collect()
+    }
+
+    /// The controller never sends unscoped adaptive reports to a tenant.
+    pub async fn adaptive(&self, site_id: Uuid) -> Vec<serde_json::Value> {
+        let inner = self.inner.read().await;
+        let cutoff = Utc::now() - chrono::Duration::minutes(3);
+        let mut reports: Vec<_> = inner
+            .sites
+            .get(&site_id)
+            .into_iter()
+            .flatten()
+            .filter(|(_, r)| r.reported_at >= cutoff)
+            .filter_map(|(id, r)| Some((*id, r.reported_at, r.adaptive_cc?)))
+            .collect();
+        reports.sort_by_key(|(id, _, _)| *id);
+        reports.into_iter().map(|(id, reported_at, sample)| serde_json::json!({
+            "agent_id": id, "reported_at": reported_at, "sample": sample,
+        })).collect()
     }
 
     /// Aggregated status of every site that has reported, ordered by domain.
@@ -224,6 +266,8 @@ mod tests {
             cache_evictions: 1,
             cache_quota_bytes: quota,
             certificate_id: String::new(),
+            adaptive_cc: None,
+            tls_client_hello: String::new(),
         }
     }
 

@@ -179,7 +179,7 @@ export function IpGroupsPage() {
         header: t('pages.ipGroups.colAction'),
         accessor: (row) => row.action,
         cell: (row) => (
-          <Badge tone={ACTION_TONE[row.action] ?? 'neutral'}>
+          !row.apply_access ? <Badge>{t('pages.ipGroups.reference')}</Badge> : <Badge tone={ACTION_TONE[row.action] ?? 'neutral'}>
             {t(`pages.ipGroups.action_${row.action}`)}
           </Badge>
         ),
@@ -463,6 +463,7 @@ export function GroupDialog({
   const [name, setName] = useState(initial?.name ?? '')
   const [description, setDescription] = useState(initial?.description ?? '')
   const [action, setAction] = useState(initial?.action ?? 'block')
+  const [applyAccess, setApplyAccess] = useState(initial?.apply_access ?? true)
   const [isGlobal, setIsGlobal] = useState(initial?.is_global ?? true)
   const [sourceUrl, setSourceUrl] = useState(initial?.source_url ?? '')
   const [syncInterval, setSyncInterval] = useState(
@@ -505,6 +506,7 @@ export function GroupDialog({
         name: name.trim(),
         description: description.trim() || null,
         action,
+        apply_access: applyAccess,
         is_global: isGlobal,
         enabled,
       }
@@ -605,6 +607,7 @@ export function GroupDialog({
             placeholder={t('pages.ipGroups.fieldNamePh')}
           />
           <Select
+            disabled={!applyAccess}
             label={t('pages.ipGroups.fieldAction')}
             value={action}
             onChange={(e) => setAction(e.target.value)}
@@ -615,6 +618,8 @@ export function GroupDialog({
           />
         </div>
 
+        <Switch checked={applyAccess} onCheckedChange={setApplyAccess}
+          label={t('pages.ipGroups.apply')} description={t('pages.ipGroups.applyHint')} />
         <Input
           label={t('pages.ipGroups.fieldDescription')}
           value={description}

@@ -18,6 +18,7 @@ pub struct Model {
     pub description: Option<String>,
     pub ip_ranges: Vec<String>,
     pub action: String,
+    pub apply_access: bool,
     pub is_global: bool,
     /// Subscription source kind: `builtin` (compiled-in vendor snapshot),
     /// `url` (operator-supplied source), `None` (manual ranges only).

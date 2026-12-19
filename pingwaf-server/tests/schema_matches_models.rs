@@ -56,6 +56,7 @@ async fn every_model_matches_the_migrated_schema() {
 
     verify_response_rate_migration(&db).await;
     verify_ip_group_key_migration(&db).await;
+    verify_traffic_defense_upgrade(&db).await;
 
     probe!(
         &db,
@@ -91,6 +92,9 @@ async fn every_model_matches_the_migrated_schema() {
         pingwaf_server::models::ip_groups::Entity,
         pingwaf_server::models::rate_limit_rules::Entity,
         pingwaf_server::models::rule_groups::Entity,
+        pingwaf_server::models::rule_subscriptions::Entity,
+        pingwaf_server::models::bot_protection::Entity,
+        pingwaf_server::models::challenge_settings::Entity,
         pingwaf_server::models::rule::Entity,
         pingwaf_server::models::access_log::Entity,
         pingwaf_server::models::security_event::Entity,
@@ -347,5 +351,64 @@ async fn verify_ip_group_key_migration(db: &sea_orm::DatabaseConnection) {
     ));
     savepoint.rollback().await.unwrap();
 
+    txn.rollback().await.unwrap();
+}
+/// Check both directions without touching the actual site's rows. The
+/// migration creates a helper function, so use a transaction-local schema
+/// rather than relying on PostgreSQL's pg_temp search_path for functions.
+async fn verify_traffic_defense_upgrade(db: &sea_orm::DatabaseConnection) {
+    use sea_orm::{
+        ConnectionTrait, DatabaseBackend, Statement, TransactionTrait,
+    };
+    use sea_orm_migration::SchemaManager;
+    let txn = db.begin().await.unwrap();
+    txn.execute_unprepared(r#"
+        CREATE SCHEMA pwaf_upgrade_fixture;
+        SET LOCAL search_path TO pwaf_upgrade_fixture;
+        CREATE TABLE sites(id uuid PRIMARY KEY);
+        CREATE TABLE challenge_settings (enabled boolean NOT NULL);
+        INSERT INTO challenge_settings VALUES(true);
+        CREATE TABLE bot_protection (enabled boolean NOT NULL, js_detection boolean NOT NULL);
+        INSERT INTO bot_protection VALUES(true,true);
+        CREATE TABLE ip_groups (id uuid PRIMARY KEY, subscription_kind text, action text, is_global boolean);
+        INSERT INTO ip_groups VALUES
+          ('9e770000-0000-4000-8000-000000000001','builtin','allow',true),
+          ('9e770000-0000-4000-8000-000000000002','builtin','block',true),
+          ('00000000-1111-2222-3333-000000000003',NULL,'allow',true);
+    "#).await.unwrap();
+    let manager = SchemaManager::new(&txn);
+    let migrations = Migrator::migrations();
+    let defense = migrations
+        .iter()
+        .find(|m| m.name().ends_with("000130_traffic_defense"))
+        .unwrap();
+    let groups = migrations
+        .iter()
+        .find(|m| m.name().ends_with("000131_reference_groups"))
+        .unwrap();
+    defense.up(&manager).await.unwrap();
+    groups.up(&manager).await.unwrap();
+    let result=txn.query_one(Statement::from_string(DatabaseBackend::Postgres,r#"
+        SELECT b.enabled AND b.js_detection AND NOT b.js_detection_active
+          AND b.automation_exceptions='[]'::jsonb AND c.enabled AND NOT c.adaptive_enabled
+          AND c.adaptive_min_rps=30
+          AND (SELECT count(*) FROM ip_groups WHERE apply_access)=2
+          AND NOT (SELECT apply_access FROM ip_groups WHERE action='allow' AND subscription_kind='builtin')
+          AND pingwaf_log_ip('192.0.2.9') <<= pingwaf_log_ip('192.0.2.0/24')
+          AND pingwaf_log_ip('not-an-address') IS NULL AS compatible
+        FROM bot_protection b CROSS JOIN challenge_settings c
+    "#)).await.unwrap().unwrap();
+    assert!(result.try_get::<bool>("", "compatible").unwrap());
+    groups.down(&manager).await.unwrap();
+    defense.down(&manager).await.unwrap();
+    let original = txn
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT enabled AND js_detection AS kept FROM bot_protection",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(original.try_get::<bool>("", "kept").unwrap());
     txn.rollback().await.unwrap();
 }

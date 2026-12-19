@@ -83,6 +83,8 @@ pub struct CreateRequest {
     pub ip_ranges: Vec<String>,
     #[serde(default = "default_action")]
     pub action: String,
+    #[serde(default = "default_true")]
+    pub apply_access: bool,
     #[serde(default)]
     pub is_global: bool,
     #[serde(default)]
@@ -105,6 +107,7 @@ pub struct UpdateRequest {
     pub ip_ranges: Option<Vec<String>>,
     #[serde(default)]
     pub action: Option<String>,
+    pub apply_access: Option<bool>,
     #[serde(default)]
     pub is_global: Option<bool>,
     #[serde(default)]
@@ -305,6 +308,7 @@ async fn linked_sites(
 
 #[derive(Debug, sea_orm::FromQueryResult, Serialize)]
 struct ExpressionIpGroup {
+    id: Uuid,
     name: String,
     group_key: String,
     is_global: bool,
@@ -321,6 +325,7 @@ async fn list_for_site(
     let groups = available_to_site(id)
         .order_by_asc(ip_groups::Column::GroupKey)
         .select_only()
+        .column(ip_groups::Column::Id)
         .column(ip_groups::Column::Name)
         .column(ip_groups::Column::GroupKey)
         .column(ip_groups::Column::IsGlobal)
@@ -544,6 +549,7 @@ async fn create(
         description: Set(non_empty(&payload.description)),
         ip_ranges: Set(ip_ranges),
         action: Set(payload.action),
+        apply_access: Set(payload.apply_access),
         is_global: Set(payload.is_global),
         subscription_kind: Set(subscription_kind),
         subscription_enabled: Set(payload.subscription_enabled),
@@ -561,6 +567,10 @@ async fn create(
     .await?;
 
     tracing::info!(group_id = %model.id, name = %model.name, "IP group created");
+    if model.is_global {
+        crate::grpc::notify_all_config_changed(&state, Some(&_current.email))
+            .await;
+    }
 
     Ok((StatusCode::CREATED, Json(model)).into_response())
 }
@@ -605,7 +615,11 @@ async fn update(
         let retained = linked_sites(&txn, target).await?;
         ensure_expression_scope(&txn, &row, &retained).await?;
     }
+    let was_global = row.is_global;
     let mut active: ip_groups::ActiveModel = row.into();
+    if let Some(enabled) = payload.apply_access {
+        active.apply_access = Set(enabled);
+    }
 
     if let Some(name) = non_empty(&payload.name) {
         validate_name(&name)?;
@@ -658,7 +672,12 @@ async fn update(
     txn.commit().await?;
 
     tracing::info!(group_id = %target, "IP group updated");
-    propagate_group_change(&state, target, Some(&_current.email)).await;
+    if was_global || updated.is_global {
+        crate::grpc::notify_all_config_changed(&state, Some(&_current.email))
+            .await;
+    } else {
+        propagate_group_change(&state, target, Some(&_current.email)).await;
+    }
 
     Ok(Json(updated))
 }
@@ -692,7 +711,9 @@ async fn remove(
     txn.commit().await?;
 
     tracing::info!(group_id = %target, "IP group deleted");
-    propagate_group_change(&state, target, Some(&_current.email)).await;
+    // The links are gone by now. Rebuild each visible bundle once so
+    // no detached agent keeps a stale grant.
+    crate::grpc::notify_all_config_changed(&state, Some(&_current.email)).await;
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -962,7 +983,7 @@ async fn sync_subscription(
                 None => {
                     return Err(
                         "IP group has no subscription source URL".to_string()
-                    )
+                    );
                 },
             };
             let client = crate::subscription::subscription_client();
@@ -989,7 +1010,11 @@ async fn sync_subscription(
                 .await
                 .map_err(|err| err.to_string())?;
             if changed {
-                propagate_group_change(state, group.id, actor).await;
+                if group.is_global {
+                    crate::grpc::notify_all_config_changed(state, actor).await;
+                } else {
+                    propagate_group_change(state, group.id, actor).await;
+                }
             }
             tracing::info!(
                 group_id = %group.id,
@@ -1160,6 +1185,7 @@ pub async fn seed_builtin_groups(
             // infrastructure, and whether they mean "allow" or "block" is
             // the operator's call once a rule or gate references the group.
             action: Set(ip_group_action::ALLOW.to_string()),
+            apply_access: Set(false),
             is_global: Set(true),
             subscription_kind: Set(Some(
                 subscription_kind::BUILTIN.to_string(),

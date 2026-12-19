@@ -2,6 +2,7 @@ import { NavLink } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import {
   House,
+  Pulse,
   Globe,
   Lock,
   ChartLine,
@@ -60,7 +61,10 @@ export function Sidebar({ collapsed, onNavigate }: SidebarProps) {
   const groups: NavGroup[] = [
     {
       labelKey: 'nav.group.overview',
-      items: [{ to: '/dashboard', labelKey: 'nav.dashboard', icon: House }],
+      items: [
+        { to: '/dashboard', labelKey: 'nav.dashboard', icon: House },
+        { to: '/defense', labelKey: 'nav.defense', icon: Pulse },
+      ],
     },
     {
       labelKey: 'nav.group.trafficLogs',

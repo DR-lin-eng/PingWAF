@@ -6,6 +6,11 @@ description = "PingWAF detection engine: normalization, signature matching, rule
 license = "Apache-2.0"
 
 [dependencies]
+zentinel-modsec = "=0.19.0"
+tar = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+tempfile = { workspace = true }
 # Self-accounting only (module/method timers and memory gauges); no allocator
 # hook, no sampling, so it is safe on the detection hot path.
 pingwaf-profiler = { path = "../pingwaf-profiler" }

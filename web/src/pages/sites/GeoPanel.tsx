@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { useParams } from 'react-router-dom'
+import { Link, useParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -137,11 +137,12 @@ export function GeoPanel() {
     if (!config) return
     // Stored as sent: "13335" and "AS13335" are both accepted by the edge.
     const asn = asnInput.trim().toUpperCase()
-    if (!/^(AS)?\d{1,10}$/.test(asn)) {
+    const value = Number(asn.replace(/^AS/, ''))
+    if (!/^(AS)?\d{1,10}$/.test(asn) || value < 1 || value > 4294967295) {
       toast.warning(t('pages.geo.invalidAsn'))
       return
     }
-    if (config.blocked_asns.includes(asn)) {
+    if (config.blocked_asns.some(old => Number(old.replace(/^AS/, '')) === value)) {
       toast.warning(t('pages.geo.duplicateAsn'))
       return
     }
@@ -156,7 +157,12 @@ export function GeoPanel() {
 
   return (
     <div>
-      <div className="mb-4 flex items-center justify-end gap-2">
+      <div className="mb-4 flex flex-wrap items-center justify-end gap-2">
+        {canWrite && (
+          <Link className="mr-auto text-sm font-medium text-brand hover:underline" to="/settings#geo-databases">
+            {t('geoDb.manage')} ↗
+          </Link>
+        )}
         <Button
           variant="secondary"
           loading={configQuery.isFetching}

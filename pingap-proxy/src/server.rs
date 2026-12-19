@@ -830,6 +830,7 @@ impl Server {
                 ctx.timing.tls_handshake = Some(handshake as i32);
             }
             ctx.conn.tls_cipher = digest_detail.tls_cipher;
+            ctx.conn.tls_client_hello = digest_detail.tls_client_hello;
             ctx.conn.tls_version = digest_detail.tls_version;
             ctx.conn.tls_kx_group = digest_detail.tls_kx_group;
             ctx.conn.tls_pq = digest_detail.tls_pq;

@@ -49,6 +49,7 @@ pub mod path_exceptions;
 pub mod rate_limit_stats;
 pub mod refresh_tokens;
 pub mod rewrite_rules;
+pub mod rule_subscriptions;
 pub mod rules;
 pub mod security_events;
 pub mod site_basic_auth;

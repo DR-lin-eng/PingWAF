@@ -350,6 +350,16 @@ impl GlobalCertificate {
         let mut tls_settings =
             TlsSettings::with_callbacks(Box::new(self.clone()))
                 .map_err(|e| invalid("new tls settings", &e))?;
+        if let Some(index) = *HELLO_INDEX {
+            tls_settings.set_client_hello_callback(move |ssl, _| {
+                if let Some(digest) =
+                    ssl.client_hello_ciphers().and_then(cipher_digest)
+                {
+                    ssl.set_ex_data(index, digest);
+                }
+                Ok(pingora::tls::ssl::ClientHelloResponse::SUCCESS)
+            });
+        }
         // `enable_h2()` is exactly `set_alpn(H2H1)`; spelling the pair out
         // lets a site that turned HTTP/1.1 off advertise h2 alone.
         tls_settings
@@ -614,6 +624,50 @@ fn apply_client_ca(
 }
 
 #[cfg(feature = "openssl")]
+type HelloIndex = openssl::ex_data::Index<openssl::ssl::Ssl, [u8; 32]>;
+
+#[cfg(feature = "openssl")]
+static HELLO_INDEX: std::sync::LazyLock<Option<HelloIndex>> =
+    std::sync::LazyLock::new(|| openssl::ssl::Ssl::new_ex_index().ok());
+
+/// ClientHello is available only inside the callback. Keep a fixed digest,
+/// never session IDs, random bytes or a client-controlled vector.
+#[cfg(feature = "openssl")]
+fn cipher_digest(ciphers: &[u8]) -> Option<[u8; 32]> {
+    if ciphers.is_empty()
+        || ciphers.len() > 1024
+        || !ciphers.len().is_multiple_of(2)
+    {
+        return None;
+    }
+    let mut hash = openssl::sha::Sha256::new();
+    for id in ciphers.as_chunks::<2>().0 {
+        if (id[0] == id[1] && id[0] & 15 == 10)
+            || *id == [0, 255]
+            || *id == [86, 0]
+        {
+            continue;
+        }
+        hash.update(id);
+    }
+    Some(hash.finish())
+}
+
+#[cfg(all(test, feature = "openssl"))]
+#[test]
+fn cipher_fingerprint_ignores_grease_but_keeps_order() {
+    assert_eq!(
+        cipher_digest(&[0x1a, 0x1a, 19, 1, 19, 2, 0, 255]),
+        cipher_digest(&[19, 1, 19, 2])
+    );
+    assert_ne!(
+        cipher_digest(&[19, 1, 19, 2]),
+        cipher_digest(&[19, 2, 19, 1])
+    );
+    assert_eq!(cipher_digest(&[19]), None);
+}
+
+#[cfg(feature = "openssl")]
 #[async_trait]
 impl pingora::listeners::TlsAccept for GlobalCertificate {
     async fn certificate_callback(&self, ssl: &mut SslRef) {
@@ -634,12 +688,21 @@ impl pingora::listeners::TlsAccept for GlobalCertificate {
         &self,
         ssl: &SslRef,
     ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-        let group = negotiated_group(ssl)?;
+        let client_hello = HELLO_INDEX
+            .as_ref()
+            .and_then(|index| ssl.ex_data(*index))
+            .copied();
+        let group = negotiated_group(ssl).unwrap_or_default();
+        if group.is_empty() && client_hello.is_none() {
+            return None;
+        }
         let pq = group.contains("MLKEM");
         // Record the sample here, keyed by the SNI: the request path cannot
         // supply it when the WAF answers before a location is matched (a
         // blocked request still had a handshake, and the card must see it).
-        if let Some(sni) = ssl.servername(NameType::HOST_NAME) {
+        if !group.is_empty()
+            && let Some(sni) = ssl.servername(NameType::HOST_NAME)
+        {
             pingap_core::record_tls_posture(
                 sni,
                 pingap_core::TlsPostureSample {
@@ -653,6 +716,7 @@ impl pingora::listeners::TlsAccept for GlobalCertificate {
             pq,
             group,
             source: "negotiated",
+            client_hello,
         }))
     }
 }

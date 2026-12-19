@@ -2020,6 +2020,7 @@ macro_rules! clone_site_rows {
 pub(crate) const CLONE_COPIED_TABLES: &[&str] = &[
     "sites",
     "rule_groups",
+    "rule_subscriptions",
     "rules",
     "rate_limit_rules",
     "cache_rules",
@@ -2465,6 +2466,8 @@ async fn clone_site(
         }
     }
 
+    use crate::models::rule_subscriptions;
+    clone_site_rows!(&txn, rule_subscriptions, source_id, new_id);
     clone_site_rows!(&txn, waf_settings, source_id, new_id);
     clone_site_rows!(&txn, challenge_settings, source_id, new_id);
     clone_site_rows!(&txn, geo_rules, source_id, new_id);

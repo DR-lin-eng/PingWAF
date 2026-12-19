@@ -43,6 +43,19 @@ function tags(html: string, name: 'th' | 'td'): string[] {
 }
 
 describe('Table column layout', () => {
+  it('preserves server ordering for a remotely sorted page and exposes it to assistive technology', () => {
+    const html = renderToStaticMarkup(
+      <Table
+        columns={[{ ...columns[1], sortable: true, accessor: (r) => r.count }]}
+        data={[{ id: 'a', label: 'a', count: 91 }, { id: 'b', label: 'b', count: 23 }]}
+        rowKey={(r) => r.id}
+        serverSort={{ value: { key: 'count', dir: 'asc' }, onChange: vi.fn() }}
+      />,
+    )
+    expect(tags(html, 'th')[0]).toContain('aria-sort="ascending"')
+    expect(html.indexOf('>91</td>')).toBeLessThan(html.indexOf('>23</td>'))
+  })
+
   it('marks every header with whitespace-nowrap', () => {
     // Otherwise a Chinese header can break between every character, letting
     // the column shrink to a single glyph.

@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -104,6 +104,7 @@ const tooltipStyle = {
 export function TrafficPanels({ siteId }: { siteId?: string }) {
   const { t } = useTranslation()
   const navigate = useNavigate()
+  const canManageDatabases = useCanWrite()
   const [range, setRange] = useState<TrafficRange>('24h')
 
   const scoped = siteId !== undefined
@@ -594,7 +595,12 @@ export function TrafficPanels({ siteId }: { siteId?: string }) {
               <CardHeader
                 title={t('pages.traffic.topAsns')}
                 description={t('pages.traffic.topAsnsHint')}
-                action={<Buildings weight="duotone" className="h-4 w-4 text-fg-subtle" />}
+                action={canManageDatabases ? (
+                  <Link to="/settings#geo-databases" className="inline-flex items-center gap-1 text-sm font-medium text-brand hover:underline">
+                    <Buildings weight="duotone" className="h-4 w-4 shrink-0" />
+                    {t('geoDb.title')} ↗
+                  </Link>
+                ) : <Buildings weight="duotone" className="h-4 w-4 text-fg-subtle" />}
               />
               <CardBody className="p-0">
                 <TopAsnsTable

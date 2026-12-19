@@ -15,6 +15,8 @@ use tracing::{debug, info, warn};
 
 use pingwaf_proto::control_plane as proto;
 
+pub mod adaptive;
+pub mod assets;
 mod auto_ban;
 mod persist;
 
@@ -616,6 +618,8 @@ pub fn site_status_str(value: i32) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WafConfig {
+    #[serde(default)]
+    pub crs_mode: String,
     pub enabled: bool,
     pub mode: WafMode,
     pub paranoia_level: u32,
@@ -1025,6 +1029,8 @@ pub const DEFAULT_CHALLENGE_VERIFY_LIMIT_PER_MINUTE: u32 = 300;
 pub struct ChallengeConfig {
     pub enabled: bool,
     pub under_attack_mode: bool,
+    #[serde(default)]
+    pub adaptive_cc: Option<proto::AdaptiveCcConfig>,
     pub default_level: ChallengeLevel,
     pub clearance_duration_seconds: u32,
     pub exempt_paths: Vec<String>,
@@ -1097,8 +1103,23 @@ pub struct BotProtectionConfig {
     /// Expanded CIDR ranges of the configured verified-bot IP group; a
     /// client IP inside any of them counts as a verified bot.
     pub verified_bot_ranges: Vec<String>,
+    #[serde(default)]
+    pub methods: BotMethods,
+    #[serde(default)]
+    pub automation_exceptions: Vec<proto::AutomationException>,
+    #[serde(default)]
+    pub blocked_tls_fingerprints: Vec<String>,
     /// Verify known crawler user agents by DNS reverse + forward lookups.
     pub dns_verification_enabled: bool,
+}
+
+/// Missing methods in a pre-upgrade snapshot mean the legacy UA-only policy.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BotMethods {
+    pub ua_analysis: Option<bool>,
+    pub js_detection: bool,
+    pub tls_fingerprint: bool,
+    pub behavioral_analysis: bool,
 }
 
 // ─── Basic Auth ─────────────────────────────────────────────
@@ -1621,6 +1642,9 @@ const BLOCKED_CAPACITY_HEADROOM: usize = 10_000;
 pub struct RuleCache {
     /// In-memory rule storage (fast, lock-free reads via ArcSwap)
     inner: ArcSwap<CachedRules>,
+    adaptive: DashMap<String, Arc<adaptive::Meter>>,
+    pub assets: assets::Assets,
+    hello: DashMap<String, Arc<arc_swap::ArcSwapOption<[u8; 32]>>>,
     /// Dynamically blocked IPs: key = "site_id:ip"
     blocked_ips: DashMap<String, BlockedIpEntry>,
     waf_auto_ban_counters: Mutex<AutoBanCounters>,
@@ -1677,6 +1701,9 @@ impl RuleCache {
     ) -> anyhow::Result<Arc<Self>> {
         let cache = Arc::new(Self {
             inner: ArcSwap::new(Arc::new(CachedRules::default())),
+            adaptive: DashMap::new(),
+            assets: assets::Assets::default(),
+            hello: DashMap::new(),
             blocked_ips: DashMap::new(),
             waf_auto_ban_counters: Mutex::new(AutoBanCounters::default()),
             cidr_index: DashMap::new(),
@@ -1706,6 +1733,8 @@ impl RuleCache {
 
         // Quotas persisted with the rules take effect before the first push
         // from the control plane arrives.
+        cache.load_baselines();
+        cache.load_assets();
         cache.apply_cache_quotas();
 
         Ok(cache)
@@ -1789,6 +1818,18 @@ impl RuleCache {
         debug!(domains = owned.len(), "applied cache disk quotas");
     }
 
+    /// One most recent fingerprint per enabled site. No raw ClientHello,
+    /// client address or UA ever crosses the control channel in this sample.
+    pub fn hello_sample(
+        &self,
+        id: &str,
+    ) -> Arc<arc_swap::ArcSwapOption<[u8; 32]>> {
+        self.hello
+            .entry(id.to_owned())
+            .or_insert_with(|| Arc::new(arc_swap::ArcSwapOption::const_empty()))
+            .clone()
+    }
+
     /// Per-site cache disk usage for the heartbeat, so the control plane can
     /// answer `/api/v1/cache/status` without polling every edge.
     ///
@@ -1814,6 +1855,21 @@ impl RuleCache {
                 "certificate status snapshot for heartbeat"
             );
         }
+        self.hello.retain(|id, _| {
+            rules.sites.get(id.as_str()).is_some_and(|s| {
+                !s.proxy_trust.enabled
+                    && s.bot_protection
+                        .as_ref()
+                        .is_some_and(|b| b.enabled && b.methods.tls_fingerprint)
+            })
+        });
+        self.adaptive.retain(|id, _| {
+            rules.sites.get(id.as_str()).is_some_and(|s| {
+                s.challenge_config
+                    .as_ref()
+                    .is_some_and(|c| c.enabled && c.adaptive_cc.is_some())
+            })
+        });
         let mut out = Vec::with_capacity(rules.sites.len());
         for (site_id, site) in rules.sites.iter() {
             // A site answers on its primary domain and every alias, and the
@@ -1837,7 +1893,23 @@ impl RuleCache {
                     .max(quota::configured_quota_mb(domain).unwrap_or(0));
             }
             let status = ssl.get(site_id.as_ref());
+            let adaptive_cc = site
+                .challenge_config
+                .as_ref()
+                .filter(|c| c.enabled)
+                .and_then(|c| c.adaptive_cc)
+                .map(|cfg| {
+                    self.adaptive_meter(site_id)
+                        .snapshot(cfg, site.observation_mode)
+                });
             out.push(proto::SiteStatus {
+                tls_client_hello: self
+                    .hello
+                    .get(site_id.as_ref())
+                    .and_then(|sample| sample.load_full())
+                    .map(|bytes| hex::encode(*bytes))
+                    .unwrap_or_default(),
+                adaptive_cc,
                 site_id: site_id.to_string(),
                 domain: site.domain.to_string(),
                 requests_total: 0,
@@ -2884,6 +2956,16 @@ impl RuleCache {
         &self,
         limit: usize,
     ) -> (Vec<BlockedIpEntry>, bool) {
+        self.blocked_ips_after(limit, None)
+    }
+
+    /// Rotate past a full page on every heartbeat. Truncated reports are
+    /// never authoritative for deletion, including the final short page.
+    pub(crate) fn blocked_ips_after(
+        &self,
+        limit: usize,
+        cursor: Option<(&str, &str)>,
+    ) -> (Vec<BlockedIpEntry>, bool) {
         use std::collections::BinaryHeap;
         // Max-heap on (site_id, ip): retain the `limit` lexicographically
         // smallest live entries.
@@ -2895,6 +2977,11 @@ impl RuleCache {
                 continue;
             }
             alive += 1;
+            if cursor.is_some_and(|after| {
+                (v.site_id.as_str(), v.ip.as_str()) <= after
+            }) {
+                continue;
+            }
             if heap.len() == limit {
                 if let Some(max) = heap.peek() {
                     // Compare without cloning; skip entries that cannot
@@ -2924,7 +3011,10 @@ impl RuleCache {
                 self.blocked_ips.get(&key).map(|e| e.value().clone())
             })
             .collect::<Vec<_>>();
-        (entries, alive > limit)
+        if cursor.is_some() && (alive <= limit || entries.is_empty()) {
+            return self.blocked_ips_after(limit, None);
+        }
+        (entries, cursor.is_some() || alive > limit)
     }
 
     // ─── Disk Persistence ───────────────────────────────────
@@ -3615,6 +3705,7 @@ impl RuleCache {
 
     fn convert_waf_config(w: &proto::WafConfig) -> WafConfig {
         WafConfig {
+            crs_mode: w.crs_mode.clone(),
             enabled: w.enabled,
             mode: WafMode::from(w.mode),
             paranoia_level: w.paranoia_level,
@@ -3758,6 +3849,7 @@ impl RuleCache {
         ChallengeConfig {
             enabled: c.enabled,
             under_attack_mode: c.under_attack_mode,
+            adaptive_cc: c.adaptive_cc,
             default_level: ChallengeLevel::from(c.default_level),
             clearance_duration_seconds: c.clearance_duration_seconds,
             exempt_paths: c.exempt_paths.clone(),
@@ -3796,10 +3888,18 @@ impl RuleCache {
         b: &proto::BotProtectionConfig,
     ) -> BotProtectionConfig {
         BotProtectionConfig {
-            enabled: b.enabled,
+            enabled: b.detectors_enabled.unwrap_or(b.enabled),
             action: WafAction::from(b.action),
             known_bots_whitelist: b.known_bots_whitelist.clone(),
             verified_bot_ranges: b.verified_bot_ranges.clone(),
+            methods: BotMethods {
+                ua_analysis: b.ua_analysis,
+                js_detection: b.js_detection,
+                tls_fingerprint: b.tls_fingerprint,
+                behavioral_analysis: b.behavioral_analysis,
+            },
+            automation_exceptions: b.automation_exceptions.clone(),
+            blocked_tls_fingerprints: b.blocked_tls_fingerprints.clone(),
             dns_verification_enabled: b.dns_verification_enabled,
         }
     }
@@ -4492,6 +4592,42 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&blocked_path).unwrap())
                 .unwrap();
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn legacy_bot_flags_and_new_master_are_distinct() {
+        let mut legacy = proto::BotProtectionConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let old = RuleCache::convert_bot_protection(&legacy);
+        assert!(old.enabled && old.methods.ua_analysis.is_none());
+        legacy.enabled = false;
+        legacy.detectors_enabled = Some(true);
+        legacy.ua_analysis = Some(false);
+        legacy.js_detection = true;
+        let new = RuleCache::convert_bot_protection(&legacy);
+        assert!(new.enabled && new.methods.js_detection);
+        assert_eq!(new.methods.ua_analysis, Some(false));
+    }
+
+    #[test]
+    fn rotating_pages_cover_all_live_blocks_without_false_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = RuleCache::new(dir.path().to_owned(), "qa".into()).unwrap();
+        for n in 1..=5 {
+            cache.block_ip("s", &format!("192.0.2.{n}"), None, "manual");
+        }
+        for (cursor, expected) in [
+            (None, "192.0.2.1"),
+            (Some(("s", "192.0.2.2")), "192.0.2.3"),
+            (Some(("s", "192.0.2.4")), "192.0.2.5"),
+            (Some(("s", "192.0.2.5")), "192.0.2.1"),
+        ] {
+            let (rows, truncated) = cache.blocked_ips_after(2, cursor);
+            assert!(truncated);
+            assert_eq!(rows[0].ip, expected);
+        }
     }
 
     #[test]

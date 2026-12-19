@@ -24,13 +24,15 @@ PingWAF は 1 つのバイナリを共有する 2 つのプロセスに分かれ
 
 ## gRPC 契約
 
-唯一の正解は `pingwaf-proto/proto/control_plane.proto` で、7 つの RPC から構成されます。
+唯一の正解は `pingwaf-proto/proto/control_plane.proto`。主な RPC は次のとおりです。
 
 | RPC | 種別 | 用途 |
 | --- | --- | --- |
 | `RegisterAgent` | 単項 | フリートに参加。`agent_id`、`agent_token`、ハートビート間隔、初期設定を受け取る |
 | `Heartbeat` | 双方向ストリーム | 生存性・統計・証明書状態の上り、コマンドの下り |
 | `SyncRules` | サーバストリーム | 変更後に新しいルールバンドルを配信 |
+| `SyncAsset` | サーバストリーム | 検証済みデータベースと受信 CRS ルールを同期 |
+| `GetCcBaseline` | 単項 | ノードとサイト別の CC 基準を取得 |
 | `ShipLogs` | クライアントストリーム | リクエスト／攻撃ログの一括送信 |
 | `ShipCertEvents` | クライアントストリーム | ACME の発行・更新イベント |
 | `ShipMetrics` | クライアントストリーム | トラフィックとキャッシュのメトリクス |

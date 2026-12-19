@@ -12,7 +12,9 @@
 //! legitimate visitor must not be locked out because an attacker filled the
 //! table) while verification must fail closed.
 
-use std::collections::HashMap;
+use std::collections::{hash_map::RandomState, HashMap};
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Length of one counting window, in seconds.
@@ -22,10 +24,8 @@ pub const LIMIT_WINDOW_SECS: i64 = 60;
 /// ~136 distinct host+IP keys per second, far above any legitimate site.
 pub const DEFAULT_MAX_TRACKED_KEYS: usize = 8192;
 
-/// How many calls between two lazy sweeps of the key table. A full scan on
-/// every call would itself be a CPU amplifier under the flood the limiter
-/// exists to contain (same reasoning as the pending-challenge sweep).
-const PRUNE_INTERVAL: u32 = 64;
+/// Full shards are swept at most once per second; idle ones every window.
+const SHARDS: usize = 64;
 
 /// Outcome of one rate-limit check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +48,7 @@ struct Window {
 #[derive(Debug, Default)]
 struct LimiterState {
     windows: HashMap<String, Window>,
-    ticks: u32,
+    swept_at: Option<i64>,
 }
 
 /// A fixed-window (60 s by default) counter per key.
@@ -61,7 +61,9 @@ struct LimiterState {
 pub struct FixedWindowLimiter {
     window_secs: i64,
     max_keys: usize,
-    state: Mutex<LimiterState>,
+    shards: Box<[Mutex<LimiterState>]>,
+    hash: RandomState,
+    tracked: AtomicUsize,
 }
 
 impl FixedWindowLimiter {
@@ -71,7 +73,11 @@ impl FixedWindowLimiter {
         Self {
             window_secs: if window_secs > 0 { window_secs } else { 60 },
             max_keys: if max_keys > 0 { max_keys } else { 1 },
-            state: Mutex::new(LimiterState::default()),
+            shards: (0..if max_keys < SHARDS { 1 } else { SHARDS })
+                .map(|_| Mutex::default())
+                .collect(),
+            hash: RandomState::new(),
+            tracked: AtomicUsize::new(0),
         }
     }
 
@@ -85,40 +91,49 @@ impl FixedWindowLimiter {
         if limit == 0 {
             return LimitDecision::Allow;
         }
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.ticks = state.ticks.wrapping_add(1);
-        // Lazy sweep: only once the table is half full, and only every
-        // `PRUNE_INTERVAL` calls.
-        if state.windows.len() >= self.max_keys / 2
-            && state.ticks.is_multiple_of(PRUNE_INTERVAL)
-        {
-            let window = self.window_secs;
-            state.windows.retain(|_, entry| {
-                now.saturating_sub(entry.started_at) < window
-            });
+        match self.count(key, now) {
+            None => LimitDecision::Saturated,
+            Some(n) if n > limit => LimitDecision::Deny,
+            Some(_) => LimitDecision::Allow,
         }
+    }
 
+    /// Returns the count in the current window. A saturated table skips
+    /// only new keys. No sweep ever stops workers on other shards.
+    pub fn count(&self, key: &str, now: i64) -> Option<u32> {
+        let idx = self.hash.hash_one(key) as usize % self.shards.len();
+        let mut state =
+            self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        let interval = if self.tracked() >= self.max_keys / 2 {
+            1
+        } else {
+            self.window_secs
+        };
+        if state
+            .swept_at
+            .is_none_or(|last| now.saturating_sub(last) >= interval)
+        {
+            let before = state.windows.len();
+            state.windows.retain(|_, w| {
+                now.saturating_sub(w.started_at) < self.window_secs
+            });
+            self.tracked
+                .fetch_sub(before - state.windows.len(), Ordering::Relaxed);
+            state.swept_at = Some(now);
+        }
         if let Some(entry) = state.windows.get_mut(key) {
             if now.saturating_sub(entry.started_at) >= self.window_secs {
-                *entry = Window {
-                    count: 0,
-                    started_at: now,
-                };
+                entry.count = 0;
+                entry.started_at = now;
             }
             entry.count = entry.count.saturating_add(1);
-            return if entry.count > limit {
-                LimitDecision::Deny
-            } else {
-                LimitDecision::Allow
-            };
+            return Some(entry.count);
         }
-
-        if state.windows.len() >= self.max_keys {
-            return LimitDecision::Saturated;
-        }
+        self.tracked
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < self.max_keys).then_some(n.saturating_add(1))
+            })
+            .ok()?;
         state.windows.insert(
             key.to_string(),
             Window {
@@ -126,27 +141,24 @@ impl FixedWindowLimiter {
                 started_at: now,
             },
         );
-        LimitDecision::Allow
+        Some(1)
     }
 
     /// Drops every tracked key. Operator reset and test isolation only: the
     /// counters are a burst guard, so forgetting them cannot grant anything
     /// beyond the current window's worth of attempts.
     pub fn clear(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .windows
-            .clear();
+        for shard in &self.shards {
+            let mut state = shard.lock().unwrap_or_else(|e| e.into_inner());
+            self.tracked
+                .fetch_sub(state.windows.len(), Ordering::Relaxed);
+            state.windows.clear();
+        }
     }
 
-    /// Number of keys currently tracked. Test and diagnostics only.
+    /// Number of keys currently tracked across all shards.
     pub fn tracked(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .windows
-            .len()
+        self.tracked.load(Ordering::Relaxed)
     }
 }
 
@@ -167,6 +179,24 @@ mod tests {
             limiter.allow("a.example:203.0.113.1", 3, 1_000),
             LimitDecision::Deny
         );
+    }
+
+    #[test]
+    fn concurrent_distinct_sources_share_one_cap() {
+        let limiter = FixedWindowLimiter::new(60, 1024);
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let limiter = &limiter;
+                scope.spawn(move || {
+                    for i in 0..2000 {
+                        limiter.count(&format!("{worker}:{i}"), 1);
+                    }
+                });
+            }
+        });
+        assert_eq!(limiter.tracked(), 1024);
+        limiter.clear();
+        assert_eq!(limiter.tracked(), 0);
     }
 
     #[test]
@@ -211,7 +241,7 @@ mod tests {
         // Long after the window, a sweep runs (the table is over half full and
         // this call is one of the throttled ones) and makes room again.
         let mut admitted = false;
-        for tick in 0..PRUNE_INTERVAL * 2 {
+        for tick in 0..128 {
             let now = 10_000 + i64::from(tick);
             if limiter.allow("fresh", 5, now) == LimitDecision::Allow {
                 admitted = true;

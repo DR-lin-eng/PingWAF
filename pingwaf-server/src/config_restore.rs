@@ -315,6 +315,33 @@ async fn merge_row<C: ConnectionTrait>(
         }
     }
 
+    // Old schema-2 snapshots also lack these additive fields. Restore
+    // their pre-feature behavior, even over a live site with active exceptions.
+    let added: &[&str] = match spec.name {
+        "challenge_settings" => &[
+            "adaptive_enabled",
+            "adaptive_min_rps",
+            "adaptive_latency_ms",
+            "adaptive_error_percent",
+        ],
+        "bot_protection" => &[
+            "js_detection_active",
+            "automation_exceptions",
+            "blocked_tls_fingerprints",
+        ],
+        "ip_groups" => &["apply_access"],
+        _ => &[],
+    };
+    for &name in added {
+        if row.get(name).is_none() {
+            if let Some(value) =
+                columns.get(name).and_then(|c| c.default.clone())
+            {
+                row[name] = value;
+            }
+        }
+    }
+
     let mut merged = base.cloned().unwrap_or_else(|| json!({}));
     merge_shallow(&mut merged, &row);
     for (field, info) in columns {
@@ -567,6 +594,38 @@ enum RowSanitisation {
 /// other violation skips the row and names it in the plan's warnings.
 fn sanitise_restored_row(table: &str, row: &mut Value) -> RowSanitisation {
     match table {
+        "ip_groups"
+            if row.get("apply_access").is_none()
+                && row.get("subscription_kind").and_then(Value::as_str)
+                    == Some("builtin")
+                && row.get("is_global").and_then(Value::as_bool)
+                    == Some(true)
+                && row.get("action").and_then(Value::as_str)
+                    == Some("allow") =>
+        {
+            row["apply_access"] = json!(false);
+            RowSanitisation::Rewritten(
+                "built-in IP ranges restored for reference only",
+            )
+        },
+        "rule_subscriptions" => {
+            // A redacted version snapshot recovers its URL in merge_row.
+            if row.get("source_url").is_none()
+                || crate::api::rule_subscriptions::valid_snapshot(row)
+            {
+                RowSanitisation::Keep
+            } else {
+                RowSanitisation::Skip("invalid rule subscription".into())
+            }
+        },
+        "bot_protection"
+            if row.get("automation_exceptions").is_some_and(|value| {
+                crate::api::bot::validated_exceptions(value.clone()).is_err()
+            }) =>
+        {
+            row["automation_exceptions"] = json!([]);
+            RowSanitisation::Rewritten("removed invalid node exceptions")
+        },
         "waf_settings" => {
             let policy = row.get("auto_ban").cloned().and_then(|value| {
                 serde_json::from_value::<pingwaf_proto::WafAutoBan>(value).ok()
@@ -892,7 +951,12 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
     if scope == VersionScope::Deployment && schema >= 2 {
         let missing: Vec<_> = tables_for(scope)
             .into_iter()
-            .filter(|spec| !tables.contains_key(spec.name))
+            // Schema 2 predates subscriptions. An omitted new table must
+            // leave current subscriptions untouched on an older backup.
+            .filter(|spec| {
+                spec.name != "rule_subscriptions"
+                    && !tables.contains_key(spec.name)
+            })
             .map(|spec| spec.name)
             .collect();
         if !missing.is_empty() {
@@ -1024,11 +1088,12 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
                     // deletes the site's whole rule set, so silently skipping
                     // it would erase a real security rule. Fail the whole
                     // restore instead of reporting success with less cover.
-                    if spec.name == "rules"
-                        && matches!(
-                            json_key(&row, "action").as_deref(),
-                            Some("block" | "challenge" | "js_challenge")
-                        )
+                    if spec.name == "rule_subscriptions"
+                        || spec.name == "rules"
+                            && matches!(
+                                json_key(&row, "action").as_deref(),
+                                Some("block" | "challenge" | "js_challenge")
+                            )
                     {
                         return Err(DbErr::Custom(format!(
                             "{} row {row_id} is an enforcing rule that cannot be restored ({reason}); restore aborted",
@@ -1064,6 +1129,11 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
                 valid_columns,
             )
             .await?;
+            if spec.name == "rule_subscriptions"
+                && !crate::api::rule_subscriptions::valid_snapshot(&restored)
+            {
+                return Err(DbErr::Custom("rule subscription is invalid or missing its source URL; use an encrypted backup".into()));
+            }
             if spec.name == "sites" {
                 let before = spec
                     .key

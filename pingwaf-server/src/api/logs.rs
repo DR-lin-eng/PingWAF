@@ -631,7 +631,7 @@ async fn get_access(
                 }
             },
             None => {
-                return Err(ApiError::NotFound("access log not found".into()))
+                return Err(ApiError::NotFound("access log not found".into()));
             },
         }
     }
@@ -674,6 +674,10 @@ pub async fn purge_logs(
     security_days: i64,
     site_id: Option<Uuid>,
 ) -> Result<PurgeOutcome, ApiError> {
+    // One sweeper per server. Concurrent manual/scheduled purges would
+    // otherwise chase the same IDs, contend on locks and exit early.
+    static SWEEPER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = SWEEPER.lock().await;
     let access_cutoff = Utc::now() - Duration::days(access_days);
     let security_cutoff = Utc::now() - Duration::days(security_days);
 
@@ -683,6 +687,7 @@ pub async fn purge_logs(
             .select_only()
             .column(access_log::Column::Id)
             .filter(access_log::Column::Timestamp.lt(access_cutoff))
+            .order_by_asc(access_log::Column::Timestamp)
             .limit(PURGE_BATCH_SIZE);
         if let Some(id) = site_id {
             batch = batch.filter(access_log::Column::SiteId.eq(id));
@@ -695,6 +700,7 @@ pub async fn purge_logs(
         if deleted.rows_affected < PURGE_BATCH_SIZE {
             break;
         }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
     let mut deleted_security = 0_u64;
@@ -703,6 +709,7 @@ pub async fn purge_logs(
             .select_only()
             .column(security_event::Column::Id)
             .filter(security_event::Column::Timestamp.lt(security_cutoff))
+            .order_by_asc(security_event::Column::Timestamp)
             .limit(PURGE_BATCH_SIZE);
         if let Some(id) = site_id {
             batch = batch.filter(security_event::Column::SiteId.eq(id));
@@ -715,6 +722,7 @@ pub async fn purge_logs(
         if deleted.rows_affected < PURGE_BATCH_SIZE {
             break;
         }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
     Ok(PurgeOutcome {

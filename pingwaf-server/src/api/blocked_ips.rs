@@ -9,18 +9,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use sea_orm::{
-    ColumnTrait, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
-    QuerySelect,
-};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::common::{load_site_read, load_site_write, parse_uuid};
+use crate::api::common::{non_empty, query_all, Page, Pagination};
 use crate::api::error::ApiError;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
-use crate::models::{agent, agent_blocked_ip, security_event, site};
+use crate::models::agent_blocked_ip;
 use sea_orm::Set;
 
 /// The narrowest CIDR a manual block may target, per family. Anything wider
@@ -153,14 +151,6 @@ pub(crate) fn ip_kind(stored: &str) -> &'static str {
     }
 }
 
-/// Per-IP attack rollup over `security_events`, grouped by client IP.
-#[derive(Debug, FromQueryResult)]
-struct AttackStats {
-    client_ip: String,
-    attack_count: i64,
-    last_attack_at: Option<DateTime<Utc>>,
-}
-
 /// One blocked IP as shown on the dashboard: the edge-side block merged with
 /// the attack history that led to it. Multiple agents may enforce the same IP;
 /// the counts and timestamps are folded into a single row.
@@ -189,6 +179,7 @@ pub fn routes() -> Router<AppState> {
         .route("/sites/{site_id}/blocked-ips", get(list))
         .route("/sites/{site_id}/blocked-ips/unblock", post(unblock))
         .route("/blocked-ips", get(global_list))
+        .route("/blocked-ips/page", get(paged_list))
         .route("/blocked-ips/block", post(manual_block))
 }
 
@@ -205,68 +196,22 @@ async fn list(
     let id = parse_uuid(&site_id, "site id")?;
     load_site_read(&state.db, id, &current).await?;
 
-    let now = Utc::now();
-    let rows = agent_blocked_ip::Entity::find()
-        .filter(agent_blocked_ip::Column::SiteId.eq(id))
-        .filter(
-            sea_orm::Condition::any()
-                .add(agent_blocked_ip::Column::ExpiresAt.is_null())
-                .add(agent_blocked_ip::Column::ExpiresAt.gt(now)),
-        )
-        .order_by_desc(agent_blocked_ip::Column::BlockedAt)
-        .all(&state.db)
-        .await?;
-
-    let stats = security_event::Entity::find()
-        .select_only()
-        .column(security_event::Column::ClientIp)
-        .column_as(security_event::Column::Id.count(), "attack_count")
-        .column_as(security_event::Column::Timestamp.max(), "last_attack_at")
-        .filter(security_event::Column::SiteId.eq(id))
-        .group_by(security_event::Column::ClientIp)
-        .into_model::<AttackStats>()
-        .all(&state.db)
-        .await?;
-    let stat_map: std::collections::HashMap<String, AttackStats> = stats
-        .into_iter()
-        .map(|s| (s.client_ip.clone(), s))
-        .collect();
-
-    let mut by_ip: std::collections::HashMap<String, BlockedIpResponse> =
-        std::collections::HashMap::new();
-    for row in rows {
-        let entry = by_ip.entry(row.ip.clone()).or_insert_with(|| {
-            let stat = stat_map.get(&row.ip);
-            BlockedIpResponse {
-                ip: row.ip.clone(),
-                kind: ip_kind(&row.ip),
-                reason: row.reason.clone(),
+    let (rows, _) =
+        active_blocks(&state, &current, Some(id), None, None).await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| BlockedIpResponse {
+                ip: row.ip,
+                kind: row.kind,
+                reason: row.reason,
                 blocked_at: row.blocked_at,
                 expires_at: row.expires_at,
-                agent_count: 0,
-                attack_count: stat.map_or(0, |s| s.attack_count),
-                last_attack_at: stat.and_then(|s| s.last_attack_at),
-            }
-        });
-        entry.agent_count += 1;
-        // The most recent report wins for reason/timestamps; expiry shows the
-        // soonest automatic unblock across enforcing agents.
-        if row.blocked_at >= entry.blocked_at {
-            entry.blocked_at = row.blocked_at;
-            if row.reason.is_some() {
-                entry.reason = row.reason.clone();
-            }
-        }
-        entry.expires_at = match (entry.expires_at, row.expires_at) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (None, Some(b)) => Some(b),
-            (a, None) => a,
-        };
-    }
-
-    let mut out: Vec<BlockedIpResponse> = by_ip.into_values().collect();
-    out.sort_by_key(|ip| std::cmp::Reverse(ip.blocked_at));
-    Ok(Json(out))
+                agent_count: row.agent_count,
+                attack_count: row.attack_count,
+                last_attack_at: row.last_attack_at,
+            })
+            .collect(),
+    ))
 }
 
 /// `POST /api/v1/sites/{site_id}/blocked-ips/unblock` — lifts a dynamic block:
@@ -283,8 +228,7 @@ async fn unblock(
     load_site_write(&state.db, id, &current).await?;
     // Only the exact stored entry is lifted: unblocking a CIDR must not
     // remove the single-IP blocks it happens to cover.
-    let target = parse_block_target(&payload.ip)?;
-    let ip = target.as_stored();
+    let ip = parse_unblock_target(&payload.ip)?;
 
     let rows = agent_blocked_ip::Entity::find()
         .filter(agent_blocked_ip::Column::SiteId.eq(id))
@@ -359,8 +303,54 @@ pub struct GlobalBlockedIpResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct GlobalListQuery {
+    #[serde(flatten)]
+    pub pagination: Pagination,
     pub site_id: Option<String>,
     pub ip: Option<String>,
+    #[serde(default)]
+    sort_by: BlockSort,
+    #[serde(default)]
+    direction: Direction,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BlockSort {
+    #[default]
+    BlockedAt,
+    AttackCount,
+    LastAttackAt,
+    ExpiresAt,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Direction {
+    Asc,
+    #[default]
+    Desc,
+}
+
+impl BlockSort {
+    // Only fixed SQL identifiers may reach the query. A stable secondary key
+    // keeps equal counts and timestamps in the same order between pages.
+    fn order(self, direction: Direction) -> String {
+        let column = match self {
+            Self::BlockedAt => "blocked_at",
+            Self::AttackCount => "attack_count",
+            Self::LastAttackAt => "last_attack_at",
+            Self::ExpiresAt => "expires_at",
+        };
+        let dir = match direction {
+            Direction::Asc => "ASC",
+            Direction::Desc => "DESC",
+        };
+        format!("{column} {dir} NULLS LAST, site_id, ip")
+    }
+
+    fn needs_history(self) -> bool {
+        matches!(self, Self::AttackCount | Self::LastAttackAt)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -372,148 +362,164 @@ pub struct ManualBlockRequest {
     pub reason: Option<String>,
 }
 
-/// Per-(site, IP) attack rollup for the global view.
-#[derive(Debug, FromQueryResult)]
-struct GlobalAttackStats {
-    site_id: Uuid,
-    client_ip: String,
-    attack_count: i64,
-    last_attack_at: Option<DateTime<Utc>>,
-}
-
-/// `GET /api/v1/blocked-ips` — every dynamic block in force, merged across
-/// agents and folded per (site, ip), with the site's display name. Admins
-/// see all sites; other accounts only their own. Optional `site_id` and
-/// `ip` (substring) filters narrow the result.
+/// Keep the array format for existing clients. The console uses the paged
+/// API to bound both the event lookup and the number of rows rendered.
 async fn global_list(
     State(state): State<AppState>,
     current: AuthUser,
     axum::extract::Query(query): axum::extract::Query<GlobalListQuery>,
 ) -> Result<Json<Vec<GlobalBlockedIpResponse>>, ApiError> {
-    // Resolve the site ids the caller may see.
-    let site_filter: Option<Vec<Uuid>> = if let Some(raw) = query
-        .site_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let id = parse_uuid(raw, "site id")?;
-        load_site_read(&state.db, id, &current).await?;
-        Some(vec![id])
-    } else if current.is_admin() {
-        None
-    } else {
-        Some(
-            site::Entity::find()
-                .filter(site::Column::UserId.eq(current.id))
-                .all(&state.db)
-                .await?
-                .into_iter()
-                .map(|row| row.id)
-                .collect(),
-        )
-    };
-
-    let now = Utc::now();
-    let mut select = agent_blocked_ip::Entity::find().filter(
-        sea_orm::Condition::any()
-            .add(agent_blocked_ip::Column::ExpiresAt.is_null())
-            .add(agent_blocked_ip::Column::ExpiresAt.gt(now)),
-    );
-    if let Some(ids) = &site_filter {
-        select =
-            select.filter(agent_blocked_ip::Column::SiteId.is_in(ids.clone()));
-    }
-    if let Some(needle) = crate::api::common::non_empty(&query.ip) {
-        select = select.filter(agent_blocked_ip::Column::Ip.contains(needle));
-    }
-    let rows = select
-        .order_by_desc(agent_blocked_ip::Column::BlockedAt)
-        .all(&state.db)
-        .await?;
-
-    let site_ids: std::collections::BTreeSet<Uuid> =
-        rows.iter().map(|row| row.site_id).collect();
-    let site_names: std::collections::HashMap<Uuid, String> =
-        site::Entity::find()
-            .filter(site::Column::Id.is_in(site_ids.iter().copied()))
-            .all(&state.db)
+    let id = checked_site(&state, &current, &query).await?;
+    Ok(Json(
+        active_blocks(&state, &current, id, non_empty(&query.ip), None)
             .await?
-            .into_iter()
-            .map(|row| (row.id, row.name))
-            .collect();
+            .0,
+    ))
+}
 
-    let mut stats_select = security_event::Entity::find()
-        .select_only()
-        .column(security_event::Column::SiteId)
-        .column(security_event::Column::ClientIp)
-        .column_as(security_event::Column::Id.count(), "attack_count")
-        .column_as(security_event::Column::Timestamp.max(), "last_attack_at")
-        .group_by(security_event::Column::SiteId)
-        .group_by(security_event::Column::ClientIp);
-    if let Some(ids) = &site_filter {
-        stats_select = stats_select
-            .filter(security_event::Column::SiteId.is_in(ids.clone()));
+async fn paged_list(
+    State(state): State<AppState>,
+    current: AuthUser,
+    axum::extract::Query(query): axum::extract::Query<GlobalListQuery>,
+) -> Result<Json<Page<GlobalBlockedIpResponse>>, ApiError> {
+    let id = checked_site(&state, &current, &query).await?;
+    let page = query.pagination.normalise();
+    let (rows, total) = active_blocks(
+        &state,
+        &current,
+        id,
+        non_empty(&query.ip),
+        Some((&page, query.sort_by, query.direction)),
+    )
+    .await?;
+    Ok(Json(Page::new(rows, total, page)))
+}
+
+async fn checked_site(
+    state: &AppState,
+    user: &AuthUser,
+    query: &GlobalListQuery,
+) -> Result<Option<Uuid>, ApiError> {
+    let Some(raw) = non_empty(&query.site_id) else {
+        return Ok(None);
+    };
+    let id = parse_uuid(&raw, "site id")?;
+    load_site_read(&state.db, id, user).await?;
+    Ok(Some(id))
+}
+
+async fn active_blocks(
+    state: &AppState,
+    current: &AuthUser,
+    site: Option<Uuid>,
+    ip: Option<String>,
+    options: Option<(&Pagination, BlockSort, Direction)>,
+) -> Result<(Vec<GlobalBlockedIpResponse>, u64), ApiError> {
+    let (page, sort, dir) = match options {
+        Some((page, sort, dir)) => (Some(page), sort, dir),
+        None => (None, BlockSort::BlockedAt, Direction::Desc),
+    };
+    let owner = (!current.is_admin()).then_some(current.id);
+    let limit = page.map(|p| p.limit() as i64);
+    let offset = page.map_or(0, |p| {
+        p.index().saturating_mul(p.limit()).min(i64::MAX as u64) as i64
+    });
+    // A block ends when the last enforcing edge releases it. A permanent
+    // report wins over every finite one. One request may trigger multiple
+    // log events, so monitor-only detections do not count as attacks.
+    // Paginate before joining to the event history except when the user
+    // explicitly ranks by it. Bound concurrent full-history sorts.
+    let _permit = if sort.needs_history() {
+        Some(super::defense_analytics::historical_permit().await?)
     } else {
-        stats_select = stats_select.filter(
-            security_event::Column::SiteId.is_in(site_ids.iter().copied()),
-        );
-    }
-    let stats = stats_select
-        .into_model::<GlobalAttackStats>()
-        .all(&state.db)
-        .await?;
-    let stat_map: std::collections::HashMap<(Uuid, String), GlobalAttackStats> =
-        stats
-            .into_iter()
-            .map(|s| ((s.site_id, s.client_ip.clone()), s))
-            .collect();
-
-    let mut by_ip: std::collections::HashMap<
-        (Uuid, String),
-        GlobalBlockedIpResponse,
-    > = std::collections::HashMap::new();
+        None
+    };
+    let order = sort.order(dir);
+    let pagination = format!("ORDER BY {order} LIMIT $4 OFFSET $5");
+    let (early, late) = if sort.needs_history() {
+        ("", pagination.as_str())
+    } else {
+        (pagination.as_str(), "")
+    };
+    let sql = format!(
+        r#"
+        WITH grouped AS (
+          SELECT b.site_id, b.ip, COALESCE(NULLIF(s.name,''), s.domain) AS site_name,
+            (array_agg(b.reason ORDER BY b.blocked_at DESC, b.id DESC))[1] AS reason,
+            max(b.blocked_at) AS blocked_at,
+            CASE WHEN bool_or(b.expires_at IS NULL) THEN NULL ELSE max(b.expires_at) END AS expires_at,
+            count(*) AS agent_count
+          FROM agent_blocked_ips b JOIN sites s ON s.id=b.site_id
+          WHERE (b.expires_at IS NULL OR b.expires_at > now())
+            AND ($1::uuid IS NULL OR s.user_id=$1)
+            AND ($2::uuid IS NULL OR b.site_id=$2)
+            AND ($3::text IS NULL OR strpos(lower(b.ip),lower($3))>0)
+          GROUP BY b.site_id, b.ip, s.id
+        ), active AS (
+          SELECT * FROM grouped {early}
+        ), singles AS (
+          SELECT a.site_id, a.ip, count(*) AS hits, max(e.timestamp) AS last_hit
+          FROM active a JOIN security_events e ON e.site_id=a.site_id AND e.client_ip=a.ip
+          WHERE strpos(a.ip,'/')=0 AND e.action IN ('block','challenge','js_challenge')
+          GROUP BY a.site_id,a.ip
+        ), networks AS MATERIALIZED (
+          SELECT site_id,ip,pingwaf_log_ip(ip) AS net FROM active WHERE strpos(ip,'/')>0
+        ), members AS (
+          SELECT e.site_id,e.client_ip,count(*) AS hits,max(e.timestamp) AS last_hit
+          FROM security_events e WHERE e.site_id IN (SELECT site_id FROM networks)
+            AND e.action IN ('block','challenge','js_challenge')
+          GROUP BY e.site_id,e.client_ip
+        ), ranges AS (
+          SELECT n.site_id,n.ip,sum(m.hits)::bigint AS hits,max(m.last_hit) AS last_hit
+          FROM networks n JOIN members m ON n.site_id=m.site_id AND pingwaf_log_ip(m.client_ip) <<= n.net
+          GROUP BY n.site_id,n.ip
+        ), scored AS (
+          SELECT a.*, coalesce(s.hits,r.hits,0) AS attack_count, coalesce(s.last_hit,r.last_hit) AS last_attack_at
+          FROM active a LEFT JOIN singles s USING(site_id,ip) LEFT JOIN ranges r USING(site_id,ip)
+          {late}
+        )
+        SELECT p.*, totals.total FROM (SELECT count(*) AS total FROM grouped) totals
+          LEFT JOIN scored p ON true ORDER BY {order}
+    "#
+    );
+    let rows = query_all(
+        &state.db,
+        &sql,
+        vec![
+            owner.into(),
+            site.into(),
+            ip.into(),
+            limit.into(),
+            offset.into(),
+        ],
+    )
+    .await?;
+    let mut total = 0;
+    let mut items = Vec::with_capacity(rows.len());
     for row in rows {
-        let key = (row.site_id, row.ip.clone());
-        let entry = by_ip.entry(key).or_insert_with(|| {
-            let stat = stat_map.get(&(row.site_id, row.ip.clone()));
-            GlobalBlockedIpResponse {
-                ip: row.ip.clone(),
-                kind: ip_kind(&row.ip),
-                site_id: row.site_id,
-                site_name: site_names
-                    .get(&row.site_id)
-                    .cloned()
-                    .unwrap_or_default(),
-                reason: row.reason.clone(),
-                blocked_at: row.blocked_at,
-                expires_at: row.expires_at,
-                agent_count: 0,
-                attack_count: stat.map_or(0, |s| s.attack_count),
-                last_attack_at: stat.and_then(|s| s.last_attack_at),
-            }
-        });
-        entry.agent_count += 1;
-        if row.blocked_at >= entry.blocked_at {
-            entry.blocked_at = row.blocked_at;
-            if row.reason.is_some() {
-                entry.reason = row.reason.clone();
-            }
-        }
-        entry.expires_at = match (entry.expires_at, row.expires_at) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (None, Some(b)) => Some(b),
-            (a, None) => a,
+        total = row.try_get::<i64>("", "total")? as u64;
+        // An expired or out-of-range page still carries the true total.
+        let Some(ip) = row.try_get::<Option<String>>("", "ip")? else {
+            continue;
         };
+        items.push(GlobalBlockedIpResponse {
+            kind: ip_kind(&ip),
+            ip,
+            site_id: row.try_get("", "site_id")?,
+            site_name: row.try_get("", "site_name")?,
+            reason: row.try_get("", "reason")?,
+            blocked_at: row.try_get("", "blocked_at")?,
+            expires_at: row.try_get("", "expires_at")?,
+            agent_count: row.try_get::<i64>("", "agent_count")? as usize,
+            attack_count: row.try_get("", "attack_count")?,
+            last_attack_at: row.try_get("", "last_attack_at")?,
+        });
     }
-
-    let mut out: Vec<GlobalBlockedIpResponse> = by_ip.into_values().collect();
-    out.sort_by_key(|ip| std::cmp::Reverse(ip.blocked_at));
-    Ok(Json(out))
+    Ok((items, total))
 }
 
 /// `POST /api/v1/blocked-ips/block` — a manual dynamic block: a `BlockIp`
-/// command goes to every registered agent (queued for the offline ones) and
+/// command goes to agents serving the site (queued for the offline ones) and
 /// mirror rows are written so the dashboard reflects the block immediately;
 /// the next heartbeat reconciles any drift. `duration_seconds = 0` blocks
 /// permanently until unblocked.
@@ -526,7 +532,7 @@ async fn manual_block(
     load_site_write(&state.db, id, &current).await?;
     let target = parse_block_target(&payload.ip)?;
     let ip = target.as_stored();
-    let duration = payload.duration_seconds.unwrap_or(0).max(0);
+    let duration = payload.duration_seconds.unwrap_or(0);
     let reason = payload
         .reason
         .as_deref()
@@ -535,12 +541,16 @@ async fn manual_block(
         .unwrap_or("manual block from dashboard")
         .to_string();
 
-    let agent_ids: Vec<Uuid> = agent::Entity::find()
-        .all(&state.db)
-        .await?
-        .into_iter()
-        .map(|row| row.id)
-        .collect();
+    let agent_ids = crate::grpc::agents_serving_site(&state.db, id).await?;
+    if agent_ids.is_empty() {
+        return Err(ApiError::Conflict("no agent serves this site".into()));
+    }
+    if !(0..=31_536_000).contains(&duration) || reason.len() > 500 {
+        return Err(ApiError::BadRequest(
+            "duration must be at most one year and reason at most 500 bytes"
+                .into(),
+        ));
+    }
 
     let request = crate::api::agents::CommandRequest {
         command: "block_ip".to_string(),
@@ -618,6 +628,28 @@ async fn manual_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paging_sorts_are_strict_and_stable() {
+        let query = |value| serde_json::from_value::<GlobalListQuery>(value);
+        let default = query(serde_json::json!({})).unwrap();
+        assert_eq!(
+            default.sort_by.order(default.direction),
+            "blocked_at DESC NULLS LAST, site_id, ip"
+        );
+        assert!(!default.sort_by.needs_history());
+        let sorted = query(
+            serde_json::json!({"sort_by":"last_attack_at","direction":"asc"}),
+        )
+        .unwrap();
+        assert_eq!(
+            sorted.sort_by.order(sorted.direction),
+            "last_attack_at ASC NULLS LAST, site_id, ip"
+        );
+        assert!(sorted.sort_by.needs_history());
+        assert!(query(serde_json::json!({"sort_by":"other"})).is_err());
+        assert!(query(serde_json::json!({"direction":"other"})).is_err());
+    }
 
     fn parse(raw: &str) -> Result<BlockTarget, ApiError> {
         parse_block_target(raw)

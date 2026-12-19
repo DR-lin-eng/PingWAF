@@ -62,10 +62,10 @@ const features = {
       points: [
         "Bouclier JavaScript de 5 secondes, preuve de travail et défis interactifs.",
         "Cookies de passage signés en HMAC et liés au site émetteur.",
-        "Listes de bots vérifiés et navigateurs connus pour préserver robots et supervision.",
+        "Les exceptions des agents de suivi exigent une source, une méthode et un chemin précis. Le WAF reste actif.",
         "Les défis s'appliquent par site : une politique stricte n'affecte pas les autres domaines.",
       ],
-      note: "Empreinte TLS et analyse comportementale sont sur la feuille de route.",
+      note: "Activez séparément le contrôle JavaScript, les empreintes ClientHello sur OpenSSL direct et l’analyse des rafales.",
       scene: {
         id: "bot",
         caption: "Politique anti-bots, robots vérifiés et actions par site.",

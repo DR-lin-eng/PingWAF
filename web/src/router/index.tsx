@@ -92,6 +92,7 @@ export const router = createBrowserRouter([
     children: [
       { index: true, element: <Navigate to="/dashboard" replace /> },
       { path: 'dashboard', element: <DashboardPage /> },
+      { path: 'defense', hydrateFallbackElement: <div className="animate-pulse p-6">PingWAF</div>, lazy: async () => ({ Component: (await import('@/pages/DefensePage')).DefensePage }) },
       { path: 'sites', element: <SitesListPage /> },
       {
         path: 'sites/:siteId',

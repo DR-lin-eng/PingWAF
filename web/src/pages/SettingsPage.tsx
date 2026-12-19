@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -28,6 +28,8 @@ import {
   ArrowSquareOut,
   X,
 } from '@phosphor-icons/react'
+import { GeoDatabases } from '@/components/config/GeoDatabases'
+import { useLocation } from 'react-router-dom'
 import { PageHeader } from '@/components/PageHeader'
 import { Card, CardBody, CardHeader } from '@/components/ui/Card'
 import { QuickNav } from '@/components/ui/QuickNav'
@@ -124,6 +126,7 @@ const SETTINGS_NAV = [
   { id: 'control-plane-tls', labelKey: 'pages.settings.controlPlaneTls' },
   { id: 'observation-mode', labelKey: 'pages.settings.observationMode' },
   { id: 'api-protection', labelKey: 'pages.settings.apiProtection' },
+  { id: 'geo-databases', labelKey: 'geoDb.title' },
   { id: 'cache', labelKey: 'pages.settings.cache' },
   { id: 'origin-tls', labelKey: 'pages.settings.originTls' },
   { id: 'tls-pq', labelKey: 'pages.settings.tlsPq' },
@@ -141,6 +144,7 @@ const SETTINGS_NAV = [
 const ADMIN_ONLY_NAV_IDS = new Set([
   'control-plane-tls',
   'observation-mode',
+  'geo-databases',
   'api-protection',
   'cache',
   'origin-tls',
@@ -155,6 +159,10 @@ const ADMIN_ONLY_NAV_IDS = new Set([
 export function SettingsPage() {
   const { t, i18n } = useTranslation()
   const { mode, setMode } = useThemeStore()
+  const { hash } = useLocation()
+  useEffect(() => {
+    if (hash === '#geo-databases') document.getElementById('geo-databases')?.scrollIntoView()
+  }, [hash])
   const canWrite = useCanWrite()
   const isAdmin = useAuthStore((s) => s.user?.role) === 'admin'
   // Section cards register their dirty flags; the page guards as a whole.
@@ -197,6 +205,7 @@ export function SettingsPage() {
           <section id="api-protection" className="scroll-mt-6">
             {isAdmin && <ApiProtectionCard canWrite={canWrite} />}
           </section>
+          {isAdmin && <section id="geo-databases" className="scroll-mt-6"><GeoDatabases /></section>}
           <section id="cache" className="scroll-mt-6">
             {isAdmin && <CacheSettingsCard canWrite={canWrite} />}
           </section>

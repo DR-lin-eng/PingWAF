@@ -18,6 +18,7 @@ import {
   Key,
   Gear,
   House,
+  Pulse,
   MoonStars,
   Translate,
   BookOpen,
@@ -49,6 +50,7 @@ interface Command {
 /** All top-level navigation destinations, grouped like the sidebar. */
 const NAV_PAGES: { to: string; labelKey: string; icon: Icon }[] = [
   { to: '/dashboard', labelKey: 'nav.dashboard', icon: House },
+  { to: '/defense', labelKey: 'nav.defense', icon: Pulse },
   { to: '/traffic', labelKey: 'nav.traffic', icon: ChartLine },
   { to: '/logs', labelKey: 'nav.logs', icon: List },
   { to: '/lifecycle', labelKey: 'nav.lifecycle', icon: FlowArrow },
@@ -74,7 +76,7 @@ const ADMIN_ONLY_PATHS = new Set([
 ])
 
 const NAV_GROUPS: { key: string; tos: string[] }[] = [
-  { key: 'nav.group.overview', tos: ['/dashboard'] },
+  { key: 'nav.group.overview', tos: ['/dashboard', '/defense'] },
   { key: 'nav.group.trafficLogs', tos: ['/traffic', '/logs', '/lifecycle'] },
   {
     key: 'nav.group.securityAssets',

@@ -23,7 +23,7 @@ export const ipGroupsApi = {
     }),
 
   listForSite: (siteId: string) =>
-    apiClient.get<Pick<IpGroup, 'name' | 'group_key' | 'is_global'>[]>(
+    apiClient.get<Pick<IpGroup, 'id' | 'name' | 'group_key' | 'is_global'>[]>(
       `/sites/${siteId}/ip-groups`,
     ),
 

@@ -23,6 +23,7 @@ pub mod config_backups;
 pub mod config_versions;
 pub mod console_auth;
 pub mod defense;
+mod defense_analytics;
 pub mod error;
 pub mod error_pages;
 pub mod geo;
@@ -44,6 +45,7 @@ pub mod proxy_settings;
 pub mod rate_limit;
 pub mod rate_limiting;
 pub mod rewrite;
+pub mod rule_subscriptions;
 pub mod rules;
 pub mod self_protection;
 pub mod server_header_settings;
@@ -203,10 +205,12 @@ pub fn build_router(state: AppState) -> Router {
         .merge(tunnels::routes())
         .merge(upgrade::routes())
         .merge(rules::routes())
+        .merge(rule_subscriptions::routes())
         .merge(rate_limiting::routes())
         .merge(cache::routes())
         .merge(logs::routes())
         .merge(analytics::routes())
+        .merge(defense_analytics::routes())
         .merge(asn::routes())
         .merge(settings::routes())
         .merge(log_retention::routes())
@@ -1168,8 +1172,7 @@ mod tests {
             .await;
         });
 
-        const REQUEST: &str =
-            "GET /dashboard HTTP/1.1\r\nHost: waf.example.com\r\nConnection: close\r\n\r\n";
+        const REQUEST: &str = "GET /dashboard HTTP/1.1\r\nHost: waf.example.com\r\nConnection: close\r\n\r\n";
 
         // Cleartext: a real HTTP answer, pointing at the TLS address.
         let mut plain = TcpStream::connect(addr).await.unwrap();

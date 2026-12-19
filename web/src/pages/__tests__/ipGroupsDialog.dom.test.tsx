@@ -30,6 +30,7 @@ function group(overrides: Partial<IpGroupResponse> = {}): IpGroupResponse {
     description: null,
     ip_ranges: ['10.0.0.0/8'],
     action: 'block',
+    apply_access: true,
     is_global: true,
     subscription_kind: 'url',
     subscription_enabled: true,

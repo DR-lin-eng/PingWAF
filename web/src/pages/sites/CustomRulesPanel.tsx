@@ -24,6 +24,7 @@ import { EmptyState } from '@/components/ui/EmptyState'
 import { SkeletonRows, SkeletonStat } from '@/components/ui/Skeleton'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
+import { RuleSubscriptions } from './RuleSubscriptions'
 import { RuleDialog } from '@/components/waf/RuleDialog'
 import { buildRuleColumns } from './ruleColumns'
 import { deriveWafConfig, ruleKeys, rulesApi } from '@/api/rules'
@@ -369,6 +370,8 @@ export function CustomRulesPanel() {
               </div>
             </div>
           )}
+
+          <RuleSubscriptions key={siteId} siteId={siteId} canWrite={canWrite} />
 
           {/* ── Rule groups ──────────────────────────────────────────── */}
           <Card className="mt-4">

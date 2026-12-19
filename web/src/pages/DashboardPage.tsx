@@ -308,7 +308,7 @@ export function DashboardPage() {
     return { data, domains, names }
   }, [siteTraffic.data, spanMs])
 
-  const statusRows = statusCodes.data ?? []
+  const statusRows = useMemo(() => statusCodes.data ?? [], [statusCodes.data])
   const statusTotal = statusRows.reduce((sum, row) => sum + row.requests, 0)
   // The card keeps the pie for the family split and only the seven busiest
   // exact codes beside it; the full list lives on the traffic page.
@@ -546,7 +546,9 @@ export function DashboardPage() {
         title={t('pages.dashboard.title')}
         description={t('pages.dashboard.description')}
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Link className="inline-flex items-center gap-1 text-[13px] font-medium text-fg-brand-strong hover:underline"
+              to={'/defense?view=wall' + (siteId ? '&site=' + siteId : '')}><Desktop />{t('wall.wall')}</Link>
             <span className="hidden items-center gap-1.5 text-xs text-fg-subtle sm:inline-flex">
               <Clock weight="duotone" className="h-3.5 w-3.5" />
               {t('pages.dashboard.autoRefresh')}

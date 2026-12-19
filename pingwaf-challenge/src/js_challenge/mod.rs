@@ -422,22 +422,7 @@ impl ChallengeEngine {
     /// audit, P1). `None` from the canonicalizer means the path cannot be
     /// scoped safely, so it is not exempt.
     fn is_exempt_path(&self, path: &str) -> bool {
-        if self.config.exempt_paths.is_empty() {
-            return false;
-        }
-        let Some(path) = pingwaf_waf::normalize::canonical_scope_path(path)
-        else {
-            return false;
-        };
-        self.config.exempt_paths.iter().any(|exempt| {
-            if exempt.ends_with('*') {
-                // Wildcard match: /api/* matches /api/foo
-                let prefix = &exempt[..exempt.len() - 1];
-                path.starts_with(prefix)
-            } else {
-                path.as_ref() == exempt
-            }
-        })
+        is_exempt_path(&self.config.exempt_paths, path)
     }
 
     /// Check if a user agent is exempt from challenges
@@ -668,6 +653,25 @@ pub fn generate_request_id() -> String {
     let mut rng = rand::rng();
     let bytes: Vec<u8> = (0..8).map(|_| rng.random()).collect();
     hex::encode(bytes)
+}
+
+/// Shared path semantics for fixed and adaptive CC protection.
+pub fn is_exempt_path(exempt_paths: &[String], path: &str) -> bool {
+    if exempt_paths.is_empty() {
+        return false;
+    }
+    let Some(path) = pingwaf_waf::normalize::canonical_scope_path(path) else {
+        return false;
+    };
+    exempt_paths.iter().any(|exempt| {
+        if exempt.ends_with('*') {
+            // Wildcard match: /api/* matches /api/foo
+            let prefix = &exempt[..exempt.len() - 1];
+            path.starts_with(prefix)
+        } else {
+            path.as_ref() == exempt
+        }
+    })
 }
 
 #[cfg(test)]

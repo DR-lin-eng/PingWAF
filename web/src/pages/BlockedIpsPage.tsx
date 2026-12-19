@@ -10,7 +10,9 @@ import { Input } from '@/components/ui/Input'
 import { Select } from '@/components/ui/Select'
 import { Badge } from '@/components/ui/Badge'
 import { Dialog } from '@/components/ui/Dialog'
-import { Table, type Column } from '@/components/ui/Table'
+import { BlockedCards } from '@/components/waf/BlockedCards'
+import { Pagination } from '@/components/ui/Pagination'
+import { Table, type Column, type TableSort } from '@/components/ui/Table'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { SkeletonRows } from '@/components/ui/Skeleton'
@@ -19,7 +21,7 @@ import { ErrorState } from '@/components/ErrorState'
 import { blockedIpsApi, blockedIpKeys } from '@/api/blockedIps'
 import { errorMessage } from '@/api/errors'
 import { validateIpOrCidr } from '@/api/ipRules'
-import { useCanWrite, useSitesList } from '@/hooks'
+import { useCanWrite, useSitesList, useDebouncedValue } from '@/hooks'
 import { formatDateTime, formatNumber, formatRelative } from '@/lib/format'
 import type { GlobalBlockedIp } from '@/api/types'
 
@@ -36,7 +38,7 @@ const DURATION_OPTIONS = [
  * Global blacklist: every dynamic block in force across all sites the caller
  * can see — WAF/rate-limit auto-blocks plus server-issued (manual) blocks —
  * each row folded per (site, IP) with its attack history. Offers one-click
- * unblock and a manual block that fans out to every registered agent. The
+ * unblock and a manual block sent to the agents serving the site. The
  * list polls because blocks appear and expire without user action.
  */
 export function BlockedIpsPage() {
@@ -45,6 +47,8 @@ export function BlockedIpsPage() {
   const queryClient = useQueryClient()
   const canWrite = useCanWrite()
 
+  const [page, setPage] = useState(1)
+  const [sort, setSort] = useState<TableSort>(null)
   const [siteFilter, setSiteFilter] = useState('')
   const [ipFilter, setIpFilter] = useState('')
   const [blockOpen, setBlockOpen] = useState(false)
@@ -56,21 +60,30 @@ export function BlockedIpsPage() {
 
   const { data: sites } = useSitesList()
 
+  const search = useDebouncedValue(ipFilter.trim(), 300)
   const filters = useMemo(
     () => ({
       site_id: siteFilter || undefined,
-      ip: ipFilter.trim() || undefined,
+      ip: search || undefined,
+      page,
+      page_size: 50,
+      sort_by: sort?.key,
+      direction: sort?.dir,
     }),
-    [siteFilter, ipFilter],
+    [siteFilter, search, page, sort],
   )
 
   const listQuery = useQuery({
     queryKey: blockedIpKeys.globalList(filters),
-    queryFn: () => blockedIpsApi.globalList(filters),
+    queryFn: () => blockedIpsApi.page(filters),
     refetchInterval: 30_000,
   })
 
-  const items = useMemo(() => listQuery.data ?? [], [listQuery.data])
+  const items = useMemo(() => listQuery.data?.items ?? [], [listQuery.data])
+  if (page > 1 && listQuery.data && items.length === 0) {
+    const last = Math.max(1, Math.ceil(listQuery.data.total / filters.page_size))
+    if (page > last) { setPage(last); setSelected(new Set()) }
+  }
 
   /* ── Row selection + batch unblock ────────────────────────────────── */
   const rowKeyOf = (r: GlobalBlockedIp) => `${r.site_id}:${r.ip}`
@@ -139,8 +152,7 @@ export function BlockedIpsPage() {
       toast.error(e instanceof Error ? e.message : String(e)),
   })
 
-  const columns: Column<GlobalBlockedIp>[] = useMemo(
-    () => [
+  const columns: Column<GlobalBlockedIp>[] = [
       {
         key: 'select',
         header: (
@@ -153,7 +165,7 @@ export function BlockedIpsPage() {
                 if (el) el.indeterminate = someSelected
               }}
               onChange={toggleAll}
-              disabled={batch !== null}
+              disabled={!canWrite || batch !== null}
               className="h-4 w-4 cursor-pointer rounded border-border align-middle disabled:cursor-not-allowed disabled:opacity-50"
             />
           </label>
@@ -168,7 +180,7 @@ export function BlockedIpsPage() {
               checked={selected.has(rowKeyOf(r))}
               onChange={() => toggleRow(r)}
               onClick={(e) => e.stopPropagation()}
-              disabled={batch !== null}
+              disabled={!canWrite || batch !== null}
               className="h-4 w-4 cursor-pointer rounded border-border align-middle disabled:cursor-not-allowed disabled:opacity-50"
             />
           </label>
@@ -179,15 +191,15 @@ export function BlockedIpsPage() {
         header: t('pages.blockedIps.colIp'),
         accessor: (r) => r.ip,
         cell: (r) => (
-          <div className="min-w-0">
-            <p className="pw-mono flex items-center gap-1.5 truncate text-[13px] font-medium text-fg-strong">
+          <div className="min-w-40 max-w-72">
+            <p className="pw-mono flex flex-wrap items-center gap-1.5 break-all text-[13px] font-medium text-fg-strong">
               {r.ip}
               {r.kind === 'cidr' && (
                 <Badge tone="warning">{t('pages.blockedIps.kindCidr')}</Badge>
               )}
             </p>
             {r.reason && (
-              <p className="line-clamp-1 text-xs text-fg-subtle">{r.reason}</p>
+              <p title={r.reason} className="line-clamp-2 break-all text-xs text-fg-subtle">{r.reason}</p>
             )}
           </div>
         ),
@@ -199,7 +211,7 @@ export function BlockedIpsPage() {
         cell: (r) => (
           <Link
             to={`/sites/${r.site_id}/security/access`}
-            className="text-[13px] text-brand hover:underline"
+            className="block min-w-24 max-w-48 break-words text-[13px] text-brand hover:underline"
             onClick={(e) => e.stopPropagation()}
           >
             {r.site_name || r.site_id}
@@ -207,10 +219,10 @@ export function BlockedIpsPage() {
         ),
       },
       {
+        sortable: true,
         key: 'attack_count',
         header: t('pages.blockedIps.colAttacks'),
         accessor: (r) => r.attack_count,
-        sortable: true,
         width: '1%',
         nowrap: true,
         cell: (r) =>
@@ -221,10 +233,10 @@ export function BlockedIpsPage() {
           ),
       },
       {
+        sortable: true,
         key: 'last_attack_at',
         header: t('pages.blockedIps.colLastAttack'),
         accessor: (r) => r.last_attack_at ?? '',
-        sortable: true,
         width: '1%',
         nowrap: true,
         cell: (r) =>
@@ -240,10 +252,10 @@ export function BlockedIpsPage() {
           ),
       },
       {
+        sortable: true,
         key: 'blocked_at',
         header: t('pages.blockedIps.colBlockedAt'),
         accessor: (r) => r.blocked_at,
-        sortable: true,
         width: '1%',
         nowrap: true,
         cell: (r) => (
@@ -261,6 +273,7 @@ export function BlockedIpsPage() {
         ),
       },
       {
+        sortable: true,
         key: 'expires_at',
         header: t('pages.blockedIps.colExpiresAt'),
         accessor: (r) => r.expires_at ?? '',
@@ -315,9 +328,7 @@ export function BlockedIpsPage() {
           </Button>
         ),
       },
-    ],
-    [t, canWrite, allSelected, someSelected, selected],
-  )
+    ]
 
   return (
     <>
@@ -365,7 +376,7 @@ export function BlockedIpsPage() {
             <Select
               aria-label={t('a11y.filterBySite')}
               value={siteFilter}
-              onChange={(e) => setSiteFilter(e.target.value)}
+              onChange={(e) => { setSiteFilter(e.target.value); setPage(1); clearSelection() }}
               options={[
                 { value: '', label: t('pages.blockedIps.filterAllSites') },
                 ...(sites ?? []).map((s) => ({
@@ -376,12 +387,12 @@ export function BlockedIpsPage() {
             />
             <Input
               value={ipFilter}
-              onChange={(e) => setIpFilter(e.target.value)}
+              onChange={(e) => { setIpFilter(e.target.value); setPage(1); clearSelection() }}
               placeholder={t('pages.blockedIps.filterIpPh')}
               className="w-52"
             />
             <span className="ml-auto text-sm text-fg-subtle">
-              {t('pages.blockedIps.total', { count: items.length })}
+              {t('pages.blockedIps.total', { count: listQuery.data?.total ?? 0 })}
             </span>
           </div>
 
@@ -400,22 +411,38 @@ export function BlockedIpsPage() {
               description={t('pages.blockedIps.emptyDescription')}
             />
           ) : (
+            <>
+            <BlockedCards items={items} canWrite={canWrite} busy={batch !== null || unblock.isPending}
+              unblock={setPendingUnblock} selection={{ checked: r => selected.has(rowKeyOf(r)), toggle: toggleRow,
+                all: allSelected, toggleAll }} />
             <Table
-              key={`${siteFilter}|${ipFilter}`}
+              className="hidden md:block"
+              serverSort={{ value: sort, onChange: (next) => {
+                setSort(next)
+                setPage(1)
+                clearSelection()
+              } }}
               columns={columns}
               data={items}
               rowKey={(r) => `${r.site_id}:${r.ip}`}
-              pageSize={50}
               dense
             />
+            <Pagination page={page} total={listQuery.data?.total ?? 0} pageSize={50}
+              onChange={(next) => { setPage(next); clearSelection() }} />
+            </>
           )}
         </CardBody>
       </Card>
 
       {blockOpen && (
         <ManualBlockDialog
+          initialSite={siteFilter}
           onClose={() => setBlockOpen(false)}
-          onBlocked={() => {
+          onBlocked={(id) => {
+            setPage(1)
+            setSiteFilter(id)
+            clearSelection()
+            setIpFilter('')
             setBlockOpen(false)
             invalidate()
           }}
@@ -468,16 +495,17 @@ export function BlockedIpsPage() {
 /* ── Manual block dialog ──────────────────────────────────────────── */
 
 interface ManualBlockDialogProps {
+  initialSite: string
   onClose: () => void
-  onBlocked: () => void
+  onBlocked: (site: string) => void
 }
 
-function ManualBlockDialog({ onClose, onBlocked }: ManualBlockDialogProps) {
+function ManualBlockDialog({ onClose, onBlocked, initialSite }: ManualBlockDialogProps) {
   const { t } = useTranslation()
   const toast = useToast()
   const { data: sites } = useSitesList()
 
-  const [siteId, setSiteId] = useState('')
+  const [siteId, setSiteId] = useState(initialSite)
   const [ip, setIp] = useState('')
   const [duration, setDuration] = useState('3600')
   const [reason, setReason] = useState('')
@@ -513,7 +541,7 @@ function ManualBlockDialog({ onClose, onBlocked }: ManualBlockDialogProps) {
           agents: result.agents,
         }),
       )
-      onBlocked()
+      onBlocked(siteId)
     },
     onError: (e) => toast.error(errorMessage(e) || t('pages.blockedIps.blockFailed')),
   })
@@ -561,6 +589,7 @@ function ManualBlockDialog({ onClose, onBlocked }: ManualBlockDialogProps) {
           label={t('pages.blockedIps.fieldReason')}
           value={reason}
           onChange={(e) => setReason(e.target.value)}
+          maxLength={160}
           placeholder={t('pages.blockedIps.fieldReasonPh')}
         />
         <div className="flex justify-end gap-2 pt-2">

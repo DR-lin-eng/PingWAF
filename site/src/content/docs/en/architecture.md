@@ -26,13 +26,15 @@ An edge can also accept **tunnels**: with `tunnel_addr` set it listens on `9443`
 
 ## The gRPC contract
 
-The single source of truth is `pingwaf-proto/proto/control_plane.proto`. Seven RPCs make up the service:
+The single source of truth is `pingwaf-proto/proto/control_plane.proto`. The main RPCs include the following methods.
 
 | RPC | Kind | Purpose |
 | --- | --- | --- |
 | `RegisterAgent` | unary | Join the fleet; receives `agent_id`, an `agent_token`, the heartbeat interval and initial site configs |
 | `Heartbeat` | bidirectional stream | Liveness, stats and certificate status up; commands down |
 | `SyncRules` | server stream | New rule bundles pushed after any configuration change |
+| `SyncAsset` | server stream | Verified database and inbound CRS updates |
+| `GetCcBaseline` | Unary | Retrieve historical CC baselines for the assigned site |
 | `ShipLogs` | client stream | Batched request and attack logs |
 | `ShipCertEvents` | client stream | ACME issuance and renewal events |
 | `ShipMetrics` | client stream | Traffic and cache metrics |

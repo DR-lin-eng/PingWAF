@@ -11,6 +11,7 @@
 pub mod ai;
 pub mod api;
 pub mod asn;
+mod assets;
 pub mod auth;
 pub mod boot_history;
 pub mod config;
@@ -106,6 +107,7 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
     // error — `access_logs.asn` then stays NULL and the ASN ranking is empty.
     if let Err(error) = tokio::task::spawn_blocking(|| {
         crate::asn::warm();
+        crate::assets::warm_crs();
         // The name mapping is also a lazy file read; warm it here so the first
         // analytics request never touches the filesystem.
         crate::asn::warm_names();
@@ -456,6 +458,8 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
     let _sync_handle =
         api::ip_groups::start_subscription_sync_scheduler(state.clone());
 
+    api::asn::start_updates(state.clone());
+    api::rule_subscriptions::start_updates(state.clone());
     // ── 9c. Start the log retention sweeper ─────────────────────────────────
     let _retention_handle = api::logs::start_retention_scheduler(state.clone());
 

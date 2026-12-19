@@ -22,25 +22,8 @@
 //! [`display_name`], which answers `Unknown (AS12345)` — the fallback is part
 //! of the API contract documented in `docs/api.md`.
 //!
-//! ## Where the AS *number* comes from
-//!
-//! This module also owns the control-plane side of the number itself. The
-//! edge resolves the ASN from the GeoIP data it ships, but that snapshot
-//! carries country ranges only (`tor_geoip`'s embedded database has no ASN
-//! table), so an agent normally reports `0` and the number has to be
-//! recovered on the control plane. The supported source is a **MaxMind ASN
-//! database** (GeoLite2-ASN, or GeoIP2-ISP / GeoIP2-Enterprise, which carry
-//! the same `autonomous_system_number` field) read from a local file:
-//!
-//! * [`MMDB_ENV`] (`PINGWAF_ASN_MMDB`) names the file, or
-//! * an administrator uploads it through `POST /api/v1/asn/database`, which
-//!   writes [`DEFAULT_MMDB_PATH`] (inside the shipped data volume).
-//!
-//! The database is read once into memory, so a lookup is a binary search in
-//! process memory: no network call, no per-row file I/O. Without a configured
-//! database [`lookup_ip`] answers `None` and `access_logs.asn` stays NULL —
-//! the ranking is then empty, which is the documented behaviour rather than a
-//! guessed value.
+//! The ASN and country MMDBs are validated on a blocking worker and
+//! shared with authenticated agents. No lookup performs a network call.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -293,7 +276,8 @@ fn path_from(configured: Option<std::ffi::OsString>) -> PathBuf {
 
 /// One loaded database plus the metadata worth reporting.
 struct AsnDatabase {
-    reader: maxminddb::Reader<Vec<u8>>,
+    reader: maxminddb::Reader<Arc<[u8]>>,
+    file: crate::assets::Asset,
     database_type: String,
     build_epoch: u64,
     path: PathBuf,
@@ -321,6 +305,8 @@ impl AsnDatabase {
 struct State {
     database: Option<Arc<AsnDatabase>>,
     attempted: bool,
+    last_checked: Option<DateTime<Utc>>,
+    sync_error: Option<String>,
     error: Option<String>,
 }
 
@@ -334,6 +320,7 @@ fn state() -> std::sync::RwLockReadGuard<'static, State> {
     STATE.read().unwrap_or_else(|poison| poison.into_inner())
 }
 
+#[cfg(test)]
 fn state_mut() -> std::sync::RwLockWriteGuard<'static, State> {
     STATE.write().unwrap_or_else(|poison| poison.into_inner())
 }
@@ -343,7 +330,7 @@ fn state_mut() -> std::sync::RwLockWriteGuard<'static, State> {
 /// `None` when no database is loaded, or the address is not in it.
 ///
 /// **Never performs I/O.** The file is read by [`warm`] at startup and by
-/// [`status`] / [`install_from_bytes`] (all of which run on a blocking thread
+/// the admin update handlers (all of which run on a blocking thread
 /// — see `api::asn`), so the log-ingestion hot path is one lock acquisition
 /// plus an in-memory lookup. A database that appears later is picked up by the
 /// status endpoint or an upload, not by traffic.
@@ -355,257 +342,308 @@ pub fn lookup_ip(ip: IpAddr) -> Option<u32> {
         .and_then(|database| database.lookup(ip))
 }
 
-/// Loads the configured database, once per process. Called at startup (so the
-/// first log batch never pays for it); [`lookup_ip`] only reads the warmed
-/// in-memory state and never performs file I/O.
+/// Reads the ASN or country data plane database. Operator files are always
+/// read-only. Auto-downloads never overwrite an operator's upload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Asn,
+    Country,
+}
+pub(crate) const KINDS: [Kind; 2] = [Kind::Asn, Kind::Country];
+
+static COUNTRY: LazyLock<RwLock<State>> =
+    LazyLock::new(|| RwLock::new(State::default()));
+
+impl Kind {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Asn => "asn",
+            Self::Country => "country",
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Asn => "geo.asn.auto",
+            Self::Country => "geo.country.auto",
+        }
+    }
+
+    pub(crate) fn operator(self) -> Option<PathBuf> {
+        let env = match self {
+            Self::Asn => MMDB_ENV,
+            Self::Country => "PINGWAF_COUNTRY_MMDB",
+        };
+        std::env::var_os(env)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn manual(self) -> PathBuf {
+        match self {
+            Self::Asn => PathBuf::from(DEFAULT_MMDB_PATH),
+            Self::Country => PathBuf::from("/var/lib/pingwaf/country.mmdb"),
+        }
+    }
+
+    pub(crate) fn pinned(self) -> bool {
+        self.operator().is_some() || self.manual().exists()
+    }
+
+    fn auto(self) -> PathBuf {
+        self.manual().with_extension("auto.mmdb")
+    }
+
+    fn path(self) -> PathBuf {
+        if let Some(path) = self.operator() {
+            return path;
+        }
+        if self.manual().exists() || !self.auto().exists() {
+            self.manual()
+        } else {
+            self.auto()
+        }
+    }
+
+    fn slot(self) -> &'static RwLock<State> {
+        match self {
+            Self::Asn => &STATE,
+            Self::Country => &COUNTRY,
+        }
+    }
+
+    fn read(self) -> std::sync::RwLockReadGuard<'static, State> {
+        self.slot().read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(self) -> std::sync::RwLockWriteGuard<'static, State> {
+        self.slot().write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn asset(self) -> Option<crate::assets::Asset> {
+        self.read().database.as_ref().map(|db| db.file.clone())
+    }
+
+    pub(crate) fn withdrawn(self) -> bool {
+        let s = self.read();
+        s.database.is_none() && s.attempted && s.error.is_none()
+    }
+
+    fn load(self) {
+        let path = self.path();
+        let loaded = if !path.exists() && self.operator().is_none() {
+            Ok(None)
+        } else {
+            read_for(self, &path).map(Arc::new).map(Some)
+        };
+        let mut s = self.write();
+        s.attempted = true;
+        match loaded {
+            Ok(db) => {
+                s.error = None;
+                s.database = db;
+            },
+            Err(error) => {
+                tracing::warn!(kind = self.name(), %error, "cannot load MMDB");
+                s.error = Some(error);
+            },
+        }
+    }
+
+    pub(crate) fn status(self) -> AsnDatabaseStatus {
+        let path = self.path();
+        if self.read().database.is_none() && path.exists() {
+            self.load();
+        }
+        let s = self.read();
+        let db = s.database.as_ref();
+        AsnDatabaseStatus {
+            path: db
+                .map_or(path.as_path(), |d| d.path.as_path())
+                .display()
+                .to_string(),
+            path_from_env: self.operator().is_some(),
+            configured: path.is_file(),
+            active: db.is_some(),
+            database_type: db.map(|d| d.database_type.clone()),
+            build_time: db.and_then(|d| {
+                DateTime::from_timestamp(i64::try_from(d.build_epoch).ok()?, 0)
+            }),
+            error: s.error.clone(),
+            sha256: db.map(|d| d.file.sha256.clone()),
+            manual: self.manual().exists(),
+            last_checked: s.last_checked,
+            last_sync_error: s.sync_error.clone(),
+            edges_synced: 0,
+            edges_online: 0,
+            auto_update: false, // set by the API from instance_settings
+        }
+    }
+
+    pub(crate) fn install(
+        self,
+        bytes: Vec<u8>,
+        automatic: bool,
+    ) -> Result<(), String> {
+        if self.operator().is_some() || (automatic && self.pinned()) {
+            return Err("operator-managed database".to_string());
+        }
+        let path = if automatic {
+            self.auto()
+        } else {
+            self.manual()
+        };
+        let db = decode(self, bytes, &path)?;
+        if automatic
+            && self
+                .read()
+                .database
+                .as_ref()
+                .is_some_and(|d| db.build_epoch < d.build_epoch)
+        {
+            return Err("refusing an older database".into());
+        }
+        crate::assets::replace(&path, &db.file.bytes)
+            .map_err(|e| format!("cannot install database: {e}"))?;
+        let mut s = self.write();
+        s.attempted = true;
+        s.database = Some(Arc::new(db));
+        s.error = None;
+        s.sync_error = None;
+        Ok(())
+    }
+
+    pub(crate) fn remove(self) -> Result<(), String> {
+        if self.operator().is_some() {
+            return Err("operator-managed database".into());
+        }
+        for path in [self.auto(), self.manual()] {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {},
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                Err(e) => return Err(format!("cannot remove database: {e}")),
+            }
+        }
+        *self.write() = State {
+            attempted: true,
+            ..State::default()
+        };
+        Ok(())
+    }
+
+    pub(crate) fn checked(self, err: Option<String>) {
+        let mut s = self.write();
+        s.last_checked = Some(Utc::now());
+        s.sync_error = err;
+    }
+}
+
 pub fn warm() {
-    if !state().attempted {
-        load_from_disk();
+    for kind in KINDS {
+        if !kind.read().attempted {
+            kind.load();
+        }
     }
 }
 
-/// Reads the database from [`mmdb_path`] and installs it, once per process.
-/// Returns true when a database is active afterwards.
-fn load_from_disk() -> bool {
-    if state().attempted {
-        return state().database.is_some();
-    }
-    let path = mmdb_path();
-    let loaded = read_database(&path);
-    apply_load(loaded)
-}
-
-/// Re-reads the database regardless of an earlier failure.
-///
-/// The once-only rule above keeps a missing file from being re-read on every
-/// log batch; this is the explicit refresh used by the status endpoint (so a
-/// file copied in after startup is picked up without a restart) and by the
-/// upload path.
-fn reload_from_disk() -> bool {
-    let path = mmdb_path();
-    let loaded = read_database(&path);
-    apply_load(loaded)
-}
-
-fn apply_load(loaded: Result<AsnDatabase, String>) -> bool {
-    let mut guard = state_mut();
-    guard.attempted = true;
-    match loaded {
-        Ok(database) => {
-            tracing::info!(
-                path = %database.path.display(),
-                database_type = %database.database_type,
-                build_epoch = database.build_epoch,
-                "ASN database loaded; access logs are enriched from it"
-            );
-            guard.error = None;
-            guard.database = Some(Arc::new(database));
-            true
-        },
-        Err(error) => {
-            // Not an error the operator must fix to run PingWAF: without the
-            // database `access_logs.asn` stays NULL and the ASN ranking is
-            // empty, which is documented. One warning per load attempt is
-            // enough — the hot path never retries.
-            tracing::warn!(%error, "ASN database not loaded; ASN analytics stays empty");
-            guard.error = Some(error);
-            guard.database = None;
-            false
-        },
-    }
-}
-
-fn read_database(path: &Path) -> Result<AsnDatabase, String> {
-    let metadata = std::fs::metadata(path).map_err(|err| {
+fn read_for(kind: Kind, path: &Path) -> Result<AsnDatabase, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|err| {
         format!("no ASN database at {}: {err}", path.display())
     })?;
-    if metadata.len() > MAX_MMDB_BYTES {
-        return Err(format!(
-            "{} is {} bytes, larger than the {MAX_MMDB_BYTES}-byte ASN database bound",
-            path.display(),
-            metadata.len()
-        ));
+    let mut buf = Vec::new();
+    file.take(MAX_MMDB_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| err.to_string())?;
+    decode(kind, buf, path)
+}
+
+fn decode(
+    kind: Kind,
+    bytes: Vec<u8>,
+    path: &Path,
+) -> Result<AsnDatabase, String> {
+    if bytes.is_empty() || bytes.len() as u64 > MAX_MMDB_BYTES {
+        return Err("invalid MMDB size".into());
     }
-    let reader = maxminddb::Reader::open_readfile(path).map_err(|err| {
-        format!("{} is not a valid MaxMind database: {err}", path.display())
-    })?;
+    let file = crate::assets::Asset::new(bytes);
+    let reader =
+        maxminddb::Reader::from_source(file.bytes.clone()).map_err(|e| {
+            format!("{} is not a valid MaxMind database: {e}", path.display())
+        })?;
     let database_type = reader.metadata().database_type.clone();
-    validate_database_type(&database_type)?;
+    match kind {
+        Kind::Asn => validate_database_type(&database_type)?,
+        Kind::Country
+            if !matches!(
+                database_type.as_str(),
+                "GeoLite2-Country"
+                    | "GeoIP2-Country"
+                    | "GeoLite2-City"
+                    | "GeoIP2-City"
+            ) =>
+        {
+            return Err("expected a MaxMind Country or City MMDB".into());
+        },
+        _ => {},
+    }
+    reader
+        .verify()
+        .map_err(|e| format!("invalid MMDB structure: {e}"))?;
     let build_epoch = reader.metadata().build_epoch;
     Ok(AsnDatabase {
         reader,
         database_type,
         build_epoch,
-        path: path.to_path_buf(),
+        file,
+        path: path.into(),
     })
 }
 
-/// Rejects a database that cannot answer an ASN query.
-///
-/// MaxMind's ASN data lives in GeoLite2-ASN, GeoIP2-ISP and
-/// GeoIP2-Enterprise; the country/city databases are refused so an operator
-/// cannot upload the wrong file and see an empty ranking with no explanation.
-fn validate_database_type(database_type: &str) -> Result<(), String> {
-    let lowered = database_type.to_ascii_lowercase();
-    if lowered.contains("asn")
-        || lowered.contains("isp")
-        || lowered.contains("enterprise")
-    {
-        return Ok(());
+fn validate_database_type(name: &str) -> Result<(), String> {
+    match name {
+        "GeoLite2-ASN" | "GeoIP2-ASN" | "GeoIP2-ISP" | "GeoIP2-Enterprise" => {
+            Ok(())
+        },
+        _ => Err(format!(
+            "{name} is not an ASN database; expected GeoLite2-ASN, GeoIP2-ISP or GeoIP2-Enterprise"
+        )),
     }
-    Err(format!(
-        "`{database_type}` is not an ASN database; use GeoLite2-ASN, GeoIP2-ISP or GeoIP2-Enterprise"
-    ))
 }
 
-/// Status of the ASN data source, for `GET /api/v1/asn/database`.
 #[derive(Debug, Serialize)]
 pub struct AsnDatabaseStatus {
-    /// File the server reads (configured path or upload default).
     pub path: String,
-    /// True when the path comes from [`MMDB_ENV`] rather than the upload.
     pub path_from_env: bool,
-    /// The file exists.
     pub configured: bool,
-    /// The database is loaded — ASN enrichment is active.
     pub active: bool,
-    /// `database_type` from the file's metadata.
     pub database_type: Option<String>,
-    /// Build timestamp from the file's metadata.
     pub build_time: Option<DateTime<Utc>>,
-    /// Why the database is not active, when it is not.
     pub error: Option<String>,
+    pub sha256: Option<String>,
+    pub manual: bool,
+    pub auto_update: bool,
+    pub edges_synced: usize,
+    pub edges_online: usize,
+    pub last_checked: Option<DateTime<Utc>>,
+    pub last_sync_error: Option<String>,
 }
 
-/// Reports the data source.
-///
-/// A file that appeared after startup (or after a failed load) is picked up
-/// here — this is the call an operator makes right after copying the database
-/// in, so it must not report a stale "missing" from boot.
-pub fn status() -> AsnDatabaseStatus {
-    let path = mmdb_path();
-    if state().database.is_none() && path.exists() {
-        reload_from_disk();
-    }
-    let guard = state();
-    AsnDatabaseStatus {
-        configured: path.exists(),
-        path_from_env: mmdb_path_from_env(),
-        active: guard.database.is_some(),
-        database_type: guard
-            .database
-            .as_ref()
-            .map(|database| database.database_type.clone()),
-        build_time: guard
-            .database
-            .as_ref()
-            .and_then(|database| build_time(database.build_epoch)),
-        error: guard.error.clone(),
-        path: path.display().to_string(),
-    }
+#[cfg(test)]
+fn read_database(path: &Path) -> Result<AsnDatabase, String> {
+    read_for(Kind::Asn, path)
 }
 
-fn build_time(epoch: u64) -> Option<DateTime<Utc>> {
-    DateTime::from_timestamp(i64::try_from(epoch).ok()?, 0)
-}
-
-/// Installs an uploaded database: validates it, persists it at
-/// [`mmdb_path`] and swaps the in-memory copy.
-///
-/// The file is written to a sibling temp path first and renamed only after it
-/// validates, so a corrupt upload leaves the previous database in place.
-pub fn install_from_bytes(bytes: Vec<u8>) -> Result<AsnDatabaseStatus, String> {
-    if bytes.is_empty() {
-        return Err("uploaded file is empty".to_string());
-    }
-    if bytes.len() as u64 > MAX_MMDB_BYTES {
-        return Err(format!(
-            "uploaded file is larger than the {MAX_MMDB_BYTES}-byte ASN database bound"
-        ));
-    }
-    let path = mmdb_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            format!("cannot create {}: {err}", parent.display())
-        })?;
-    }
-    // A unique temp name: two administrators uploading at once must not
-    // interleave their bytes into one file and fail validation.
-    let temp =
-        path.with_extension(format!("mmdb.{}.tmp", uuid::Uuid::new_v4()));
-    std::fs::write(&temp, &bytes)
-        .map_err(|err| format!("cannot write {}: {err}", temp.display()))?;
-    let mut database = match read_database(&temp) {
-        Ok(database) => database,
-        Err(error) => {
-            let _ = std::fs::remove_file(&temp);
-            return Err(error);
-        },
-    };
-    if let Err(err) = std::fs::rename(&temp, &path) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!("cannot replace {}: {err}", path.display()));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(
-            &path,
-            std::fs::Permissions::from_mode(0o600),
-        );
-    }
-    database.path = path;
-    let database_type = database.database_type.clone();
-    let build_epoch = database.build_epoch;
-    {
-        let mut guard = state_mut();
-        guard.attempted = true;
-        guard.error = None;
-        guard.database = Some(Arc::new(database));
-    }
-    tracing::info!(
-        path = %mmdb_path().display(),
-        database_type = %database_type,
-        build_epoch,
-        bytes = bytes.len(),
-        "ASN database uploaded"
-    );
-    Ok(status())
-}
-
-/// Removes an uploaded database and clears the in-memory copy.
-///
-/// Refused when [`MMDB_ENV`] names the file: that path is the operator's, not
-/// the upload's, so deleting it behind their back would be a surprise.
-pub fn remove_uploaded() -> Result<AsnDatabaseStatus, String> {
-    if mmdb_path_from_env() {
-        return Err(format!(
-            "the ASN database path is set by {MMDB_ENV}; remove the file on the host instead"
-        ));
-    }
-    let path = mmdb_path();
-    match std::fs::remove_file(&path) {
-        Ok(()) => {},
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
-        Err(err) => {
-            return Err(format!("cannot remove {}: {err}", path.display()));
-        },
-    }
-    {
-        let mut guard = state_mut();
-        guard.database = None;
-        guard.attempted = false;
-        guard.error = None;
-    }
-    tracing::info!(path = %path.display(), "ASN database removed");
-    Ok(status())
+#[cfg(test)]
+fn status() -> AsnDatabaseStatus {
+    Kind::Asn.status()
 }
 
 /// Loads an in-memory database into the process-wide slot. Tests only: the
 /// production paths are [`warm`] and [`install_from_bytes`].
 #[cfg(test)]
 fn install_for_tests(bytes: &[u8]) -> Result<(), String> {
-    let reader = maxminddb::Reader::from_source(bytes.to_vec())
+    let reader = maxminddb::Reader::from_source(Arc::<[u8]>::from(bytes))
         .map_err(|err| err.to_string())?;
     let database_type = reader.metadata().database_type.clone();
     let build_epoch = reader.metadata().build_epoch;
@@ -617,6 +655,7 @@ fn install_for_tests(bytes: &[u8]) -> Result<(), String> {
         database_type,
         build_epoch,
         path: PathBuf::from("test://asn-test.mmdb"),
+        file: crate::assets::Asset::new(bytes.to_vec()),
     }));
     Ok(())
 }
@@ -743,8 +782,9 @@ mod tests {
     #[test]
     fn the_fixture_database_decodes_an_asn_record() {
         let bytes = include_bytes!("../assets/test/asn-test.mmdb");
-        let reader = maxminddb::Reader::from_source(bytes.to_vec())
-            .expect("fixture is a valid MaxMind database");
+        let reader =
+            maxminddb::Reader::from_source(Arc::<[u8]>::from(&bytes[..]))
+                .expect("fixture is a valid MaxMind database");
         let database_type = reader.metadata().database_type.clone();
         let build_epoch = reader.metadata().build_epoch;
         assert_eq!("GeoLite2-ASN", database_type);
@@ -754,6 +794,7 @@ mod tests {
             database_type,
             build_epoch,
             path: PathBuf::from("test://asn-test.mmdb"),
+            file: crate::assets::Asset::new(bytes.to_vec()),
         };
         assert_eq!(
             Some(64_500),
