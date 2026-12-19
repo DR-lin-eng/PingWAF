@@ -1,0 +1,75 @@
+name: Build PingWAF Linux amd64 (0cedad32)
+
+on:
+  push:
+    branches: [codex/pingwaf-linux-amd64-0cedad32]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  binary:
+    if: github.repository == 'DR-lin-eng/PingWAF' && github.ref == 'refs/heads/codex/pingwaf-linux-amd64-0cedad32'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      SOURCE_SHA: 0cedad32f782bd583ad45ee3ea40d0e4e1718655
+      CARGO_BUILD_JOBS: 3
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_RETRY: 5
+      RUSTUP_TOOLCHAIN: "1.100.1"
+      PROTOC: /usr/bin/protoc
+      CFLAGS: -march=x86-64 -mtune=generic
+      CXXFLAGS: -march=x86-64 -mtune=generic
+    steps:
+      - name: Check out the merged revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 0cedad32f782bd583ad45ee3ea40d0e4e1718655
+          persist-credentials: false
+      - name: Prepare Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.14.0'
+          package-manager-cache: false
+      - name: Build dashboard
+        working-directory: web
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          test -s dist/index.html
+      - name: Prepare Rust and native dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake libclang-dev pkg-config libssl-dev nasm
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc -Vv
+          df -h .
+      - name: Build optimized OpenSSL all-in-one binary
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --bin pingwaf --features full --target x86_64-unknown-linux-gnu
+          git diff --exit-code
+      - name: Verify revision and package
+        run: |
+          set -euo pipefail
+          mkdir package
+          install -m 0755 target/x86_64-unknown-linux-gnu/release/pingwaf package/pingwaf
+          cp web/dist/index.html package/dashboard.html
+          cd package
+          ./pingwaf --version | tee VERSION
+          grep -Fq "($SOURCE_SHA, tls=openssl)" VERSION
+          file pingwaf | grep 'x86-64'
+          ldd pingwaf
+          sha256sum pingwaf dashboard.html VERSION | tee SHA256SUMS
+      - name: Upload binary and verification files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pingwaf-linux-amd64-0cedad32
+          path: package/
+          retention-days: 1
+          if-no-files-found: error
