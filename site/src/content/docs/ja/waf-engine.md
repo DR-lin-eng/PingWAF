@@ -79,3 +79,11 @@ http.request.method in {"TRACE" "TRACK"}
 ## しきい値の変更箇所
 
 サイト単位の WAF 設定は `PUT /api/v1/sites/{site_id}/waf/settings` で書き込みます（`waf_enabled`、`mode`、`paranoia_level`、`advanced_mode`、監視フラグ、`body_stage_timeout_secs`）。同じ値が `WafConfig` の `anomaly_threshold` と `paranoia_level` としてエージェントへ届きます。
+
+## 自動 CC とルール購読
+
+すべてのノードを更新してください。サイトの自動 CC は5秒ごとに平常時のトラフィック、オリジン遅延、エラー率、処理待ちを比較します。異常が続くと防御を強化し、回復後に段階的に緩和します。防御モニターで期間を比較し、全画面でイベントを確認できます。
+
+報告ノードの例外は送信元 CIDR、メソッド、完全一致パスで指定します。CC も任意で除外できます。認証、拒否、個別制限と WAF は有効です。IP グループを参照専用にも設定できます。
+
+カスタムルールで公開 HTTPS JSON または [OWASP CRS](https://github.com/coreruleset/coreruleset) を監視モードで購読できます。受信ルールは安定版 4.x を毎日確認します。設定の IP データベースはアップロードと [P3TERX](https://github.com/P3TERX/GeoLite.mmdb) の日次更新に対応します。

@@ -38,13 +38,15 @@ A single **control plane** defines sites, rules and policies; one or many **data
 
 <img src="./asset/readme-architecture.webp" alt="PingWAF architecture: clients reach edge agents over HTTP/HTTPS; each agent streams rules and telemetry with the control plane over a gRPC bidirectional stream; only clean traffic continues to the origin" width="1000">
 
-The control plane and the data plane talk over the `ControlPlane` gRPC service (defined in [`control_plane.proto`](./pingwaf-proto/proto/control_plane.proto)) with seven RPCs:
+The control plane and the data plane talk over the `ControlPlane` gRPC service (defined in [`control_plane.proto`](./pingwaf-proto/proto/control_plane.proto)) including these RPCs.
 
 | RPC | Kind | Purpose |
 | --- | --- | --- |
 | `RegisterAgent` | Unary | An agent joins the fleet and receives its ID + heartbeat interval |
 | `Heartbeat` | Bidirectional stream | Liveness, stats and per-site certificate status upstream; live commands downstream |
 | `SyncRules` | Server stream | Rule bundles pushed to agents whenever policy changes |
+| `SyncAsset` | Server stream | Verified ASN, country and OWASP CRS data shared across sites |
+| `GetCcBaseline` | Unary | Retrieve historical CC baselines for the assigned site |
 | `ShipLogs` | Client stream | Batched request/attack logs streamed to the control plane |
 | `ShipCertEvents` | Client stream | ACME issuance events captured on the agent, streamed to the control plane |
 | `ShipMetrics` | Client stream | Batched traffic metrics streamed to the control plane |
@@ -68,7 +70,10 @@ The control plane and the data plane talk over the `ControlPlane` gRPC service (
 
 ### 🤖 CC & Bot Defense
 - **CC protection / 5-second shield** — JavaScript challenge, Proof-of-Work and interactive challenges, with HMAC-signed clearance cookies.
-- **Bot protection** — verified-bot whitelist, known-browser pass-through and a configurable action for everything else; TLS fingerprinting and behavioral analysis are on the roadmap.
+- **Adaptive CC** learns healthy traffic per site and uses request concentration, latency, errors and concurrency to escalate and relax protection.
+- **Bot protection** supports independent UA, JavaScript, OpenSSL ClientHello and behavior checks. Scope reporting-node exceptions to the source CIDR, method and exact path.
+- **Rule subscriptions** support native JSON rules and automatic inbound [OWASP CRS](https://github.com/coreruleset/coreruleset) updates. [Setup and migration notes](docs/user-guide.md#adaptive-cc-and-reporting-nodes).
+- **Defense monitor** compares traffic, displays live QPS and egress, and plots mitigation sources on a full-screen world map. Administrators can upload MMDB files or use daily GeoLite2 updates from [P3TERX](https://github.com/P3TERX/GeoLite.mmdb).
 
 ### 🚦 Access Control
 - **IP access rules** — `block` / `allow` / `challenge` / `js_challenge`, with CIDR ranges, CSV bulk import and named rules.

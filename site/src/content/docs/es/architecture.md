@@ -24,13 +24,15 @@ La consola se compila en el binario con `rust-embed`, así que no hay un fronten
 
 ## Contrato gRPC
 
-La fuente única es `pingwaf-proto/proto/control_plane.proto`, con siete RPC:
+La fuente única es `pingwaf-proto/proto/control_plane.proto`. Estos son los RPC principales.
 
 | RPC | Tipo | Uso |
 | --- | --- | --- |
 | `RegisterAgent` | unario | Une el agente a la flota; devuelve `agent_id`, `agent_token`, intervalo de heartbeat y configuración inicial |
 | `Heartbeat` | flujo bidireccional | Liveness, estadísticas y estado de certificados; comandos hacia el agente |
 | `SyncRules` | flujo del servidor | Nuevos paquetes de reglas tras cada cambio |
+| `SyncAsset` | flujo del servidor | Sincroniza bases verificadas y reglas CRS de entrada |
+| `GetCcBaseline` | unario | Consultar el histórico CC del sitio y nodo |
 | `ShipLogs` | flujo del cliente | Logs de petición y ataque por lotes |
 | `ShipCertEvents` | flujo del cliente | Eventos de emisión y renovación ACME |
 | `ShipMetrics` | flujo del cliente | Métricas de tráfico y caché |

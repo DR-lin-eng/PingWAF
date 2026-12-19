@@ -104,3 +104,11 @@ Bot protection is configured per site with `ua_analysis`, `js_detection`, `tls_f
 ## Where to change thresholds
 
 Site-level WAF settings are written through `PUT /api/v1/sites/{site_id}/waf/settings`: `waf_enabled`, `mode`, `paranoia_level`, `advanced_mode`, monitor flags and `body_stage_timeout_secs`. The same values flow to agents in `WafConfig` with `anomaly_threshold` and `paranoia_level`.
+
+## Adaptive CC and subscriptions
+
+Upgrade all edges before enabling new detectors. Under site protection, adaptive CC compares five-second traffic windows with healthy history, origin latency, errors and in-flight requests. It starts in observation, escalates under sustained pressure and recovers gradually. Fixed limits remain in effect. Use the defense monitor to compare periods or display a full-screen event map.
+
+In Bot protection, exempt a reporting agent with its source CIDR, method and exact path. Only the optional CC exemption also covers emergency and adaptive challenges. Bans, authentication, rate rules and WAF still apply. Set an IP group to reference-only for use as a data source.
+
+Custom rules can subscribe to public HTTPS JSON or [OWASP CRS](https://github.com/coreruleset/coreruleset). Start in monitor mode. The shared CRS 4.x ruleset covers inbound phases. Settings → IP databases supports uploads and daily updates from [P3TERX](https://github.com/P3TERX/GeoLite.mmdb). Check the edge digest counts after a change.

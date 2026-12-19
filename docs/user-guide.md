@@ -2025,28 +2025,36 @@ Examples:
 - Ask for basic auth only under `/admin`: set the basic-auth `path` to `/admin` with `match_type: "prefix"`.
 - Restrict a country block list to the API only: set the geo `path` to `/api/*` with `match_type: "wildcard"`.
 
+## Adaptive CC and reporting nodes
+
+Upgrade the control plane and every edge before enabling these controls. Older agents do not implement reporting exceptions, independent bot methods, asset sync, CRS or adaptive CC. The migration keeps the old UA setting. The previously inactive JavaScript switch is opt-in after upgrade. The three default global allow groups for Google, Yandex and Cloudflare become reference-only. Review any reliance on those implicit grants. A group with **Apply access action directly** off can still supply an explicit rule, bot verification or trusted proxy scope.
+
+Open **Sites → Protection → Rate limiting and challenge**. Enable CC and adaptive protection, save, then inspect the status last reported by each agent. Fixed per-IP limits, emergency mode and explicit rules remain in effect. Start with thresholds above normal bursts. The defaults are 30 QPS per site per edge, 800 ms average origin latency and 15% origin 5xx. The controller measures in-flight requests, repeated visits, hot routes, origin responses and QPS every five seconds. It learns normal QPS and latency from healthy windows, warms up over six windows and uses a moving average with weight down to 1/120. When cold, the agent also requests historical medians scoped to its site and agent identity. The server samples two 15-minute slices ending ten minutes and one day ago, limited to 50,001 rows each. It discards the oldest partial minute and needs at least three healthy minutes with five or more requests. Local learning continues without a seed if this is unavailable. The agent checkpoints only those averages and sample counts every five minutes and rejects corrupt or day-old baselines.
+
+- One stressed window starts observation. Two consecutive windows trigger targeted browser challenges and short 429 responses for repeated requests.
+- Three consecutive windows with origin impact lower the repeat threshold. When one route dominates at least 65% of the sample, protection also challenges new HTML navigations to that route and sheds alternate sessionless GET/HEAD requests to it. Ordinary writes never receive that first-visit treatment.
+- Three quiet windows reduce the level by one. Global observation records adaptive decisions without enforcing them. Existing CC path exemptions and site-bound clearance cookies are respected. These signals describe application pressure, not upstream link saturation.
+
 ## Bot Protection
 
-```
-Sites → [site] → Bot Protection
-```
+In **Sites → Bot protection**, enable the detectors independently. Choose log mode first to check which clients match. The verified crawler IP group, DNS checks and UA whitelist continue to apply. A UA claim alone is weak evidence of identity.
 
-| Setting | Description |
-|---------|-------------|
-| Enable bot protection | Turn classification on or off |
-| User-Agent analysis | Inspect the User-Agent header to classify traffic |
-| Bot action | `block`, `challenge`, or `log` — applied to traffic classified as a bot (non-browser user agents) |
-| Known bots | Whitelist of good crawlers that always pass |
+| Method | What it checks |
+|---|---|
+| User-Agent | Missing or non-browser UA when enabled |
+| JavaScript | Asks an HTML GET navigation without clearance to complete the existing browser check. The probe skips API writes, authorization headers, upgrades and non-document fetches. |
+| TLS | Direct OpenSSL ClientHello cipher IDs, in order without GREASE or SCSV, hashed with SHA-256. Compares configured digests and a known generic library profile claiming a browser UA. Trusted proxy sites, plaintext, Rustls and missing samples skip this signal. |
+| Behavior | Per-site and per-address bursts and repeated visits to one method/path in bounded ten-second windows |
 
-How a request is classified:
+Use **Reporting node exceptions** with an exact method, path and source network, for example `POST`, `/api/node/report` and `192.0.2.10/32`. Confirm the client address in access logs and configure trusted proxy ranges first. This skips only Bot unless **Skip CC too** is checked. That option works independently of the Bot master switch and covers both fixed and adaptive CC. IP bans, access control, authentication, AI crawler policy, explicit rate rules and WAF still run. Keep authenticating the node at the origin. The query string is ignored.
 
-1. Verified bots whose User-Agent matches a **known bots** entry pass.
-2. Real browsers (known browser user agents) pass.
-3. Everything else receives the configured **bot action**.
+## Subscriptions and data files
 
-Known-bot entries are case-insensitive substrings matched against the User-Agent header (e.g., `Googlebot`); the console offers quick-add suggestions for common crawlers.
+In **Sites → Protection → Custom rules**, subscribe to a public JSON feed or enable [OWASP CRS](https://github.com/coreruleset/coreruleset) in monitor mode. The site WAF switch and mode remain authoritative. Failed updates keep the last working data. Local rules remain separate. The control plane checks the stable 4.x minimal archive daily while enabled and verifies the GitHub release SHA-256. Edges share one inbound zentinel-modsec instance. Phase 1 and 2 cover headers, URI and the body within the existing scan limits. Response phases are out of scope. Check site-specific false positives before blocking.
 
-JavaScript detection, TLS fingerprinting and behavioral analysis appear in the console as *Coming soon* — they are roadmap items, not implemented yet.
+**Settings → IP databases** manages GeoLite2-ASN and GeoLite2-Country. By default the control plane checks [P3TERX/GeoLite.mmdb](https://github.com/P3TERX/GeoLite.mmdb) at startup and daily. Data provided by MaxMind is subject to the [GeoLite2 terms](https://www.maxmind.com/en/geolite2/eula). Uploads pause updates. Environment paths `PINGWAF_ASN_MMDB` and `PINGWAF_COUNTRY_MMDB` are read-only overrides. Removal deletes that type's local uploads and automatic copy and disables updates until re-enabled. Agent polling is every 30 seconds. Watch the online digest match counts after changes. Keep the deployment data volume and agent cache across restarts. [API details](api.md#rule-subscriptions).
+
+Use **Defense monitor** for today, yesterday or an explicit time range. The five-second live charts measure completed log buckets and lag by the shipping interval. Counts reflect access-log filtering, retention and dropped logs. Filtering counts edge-marked mitigation responses, including challenges. Rankings and the map use security events. Geographic arcs point to a symbolic WAF destination. The latest-event list covers 24 hours and the trend covers seven days ending at the selected end time.
 
 ## AI Assistant
 

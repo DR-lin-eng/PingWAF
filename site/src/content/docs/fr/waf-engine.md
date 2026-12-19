@@ -79,3 +79,11 @@ Configurée par site : `ua_analysis`, `js_detection`, `tls_fingerprint`, `behavi
 ## Où régler les seuils
 
 Les réglages WAF par site s'écrivent via `PUT /api/v1/sites/{site_id}/waf/settings` : `waf_enabled`, `mode`, `paranoia_level`, `advanced_mode`, options de surveillance et `body_stage_timeout_secs`. Les mêmes valeurs parviennent aux agents dans `WafConfig` avec `anomaly_threshold` et `paranoia_level`.
+
+## Protection CC adaptative et abonnements
+
+Mettez à jour tous les nœuds avant activation. Chaque site compare le trafic par fenêtres de cinq secondes avec son historique, la latence de l’origine, les erreurs et les requêtes en cours. La protection augmente si la pression persiste et diminue progressivement. Le moniteur compare les périodes et affiche la carte des événements en plein écran.
+
+Pour les agents de suivi, indiquez le CIDR source, la méthode et le chemin exact dans la politique anti-bots. L’exemption CC est facultative. Les blocages, l’authentification, les limites explicites et le WAF restent actifs. Un groupe IP peut servir uniquement de référence.
+
+Les règles personnalisées acceptent des flux JSON HTTPS publics ou [OWASP CRS](https://github.com/coreruleset/coreruleset) en observation. La version stable 4.x des règles entrantes est vérifiée chaque jour. Les bases IP acceptent un fichier ou les mises à jour quotidiennes de [P3TERX](https://github.com/P3TERX/GeoLite.mmdb).

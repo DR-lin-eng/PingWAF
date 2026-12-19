@@ -26,13 +26,15 @@ PingWAF 把系统拆成两个进程，它们共用同一个二进制。**控制�
 
 ## gRPC 契约
 
-唯一真源是 `pingwaf-proto/proto/control_plane.proto`，服务由 7 个 RPC 组成：
+唯一真源是 `pingwaf-proto/proto/control_plane.proto`。主要 RPC 如下。
 
 | RPC | 类型 | 用途 |
 | --- | --- | --- |
 | `RegisterAgent` | 一元 | 加入集群；返回 `agent_id`、`agent_token`、心跳间隔与初始站点配置 |
 | `Heartbeat` | 双向流 | 上报存活、统计与证书状态，下发命令 |
 | `SyncRules` | 服务端流 | 配置变更后推送新规则包 |
+| `SyncAsset` | 服务端流 | 分块同步经校验的数据库和入站 CRS 规则 |
+| `GetCcBaseline` | 一元调用 | 获取当前节点与站点的历史 CC 基线 |
 | `ShipLogs` | 客户端流 | 批量上报请求与攻击日志 |
 | `ShipCertEvents` | 客户端流 | ACME 签发与续期事件 |
 | `ShipMetrics` | 客户端流 | 流量与缓存指标 |

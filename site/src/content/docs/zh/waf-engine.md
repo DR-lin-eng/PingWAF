@@ -96,3 +96,11 @@ Bot 防护按站点配置：`ua_analysis`、`js_detection`、`tls_fingerprint`�
 ## 在哪里调整阈值
 
 站点级 WAF 设置通过 `PUT /api/v1/sites/{site_id}/waf/settings` 写入：`waf_enabled`、`mode`、`paranoia_level`、`advanced_mode`、monitor 开关与 `body_stage_timeout_secs`。这些值会随 `WafConfig` 的 `anomaly_threshold` 与 `paranoia_level` 下发给 Agent。
+
+## 自适应 CC 和订阅
+
+请先升级所有节点。站点自适应 CC 每 5 秒比较健康流量历史、源站延迟、错误率、重复访问和并发积压。持续异常时从观察逐步升级，恢复后自动降档。固定限流仍然有效。防护监控可按时段对比，或全屏展示来源、事件和实时流量。
+
+在 Bot 防护中为自动上报填写来源 IP/CIDR、HTTP 方法和精确路径。默认仅免 Bot，可另选跳过固定和自适应 CC。黑名单、认证、显式限流和 WAF 照常执行。只用于可信代理或爬虫验证的 IP 组应设为仅供引用。
+
+自定义规则支持公开 HTTPS JSON 和 [OWASP CRS](https://github.com/coreruleset/coreruleset) 订阅，默认先观察。CRS 每天检查稳定版 4.x 入站规则。设置中的 IP 数据库支持上传 ASN 与国家库，默认每日从 [P3TERX](https://github.com/P3TERX/GeoLite.mmdb) 校验更新。操作后可核对节点同步数。

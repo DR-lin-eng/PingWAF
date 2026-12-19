@@ -62,10 +62,10 @@ const features = {
       points: [
         "Escudo JavaScript de 5 segundos, proof of work y desafíos interactivos.",
         "Las cookies de paso están firmadas con HMAC y ligadas al sitio que las emitió.",
-        "Listas de bots verificados y navegadores conocidos para no romper rastreadores ni monitorización.",
+        "Cada excepción de un nodo requiere origen, método y ruta exactos. El WAF sigue activo.",
         "Los desafíos se aplican por sitio, sin afectar a otros dominios.",
       ],
-      note: "La huella TLS y el análisis de comportamiento están en la hoja de ruta.",
+      note: "Activa por separado la verificación JavaScript, la huella ClientHello de OpenSSL directo y el análisis de ráfagas.",
       scene: {
         id: "bot",
         caption: "Política de bots, bots verificados y acciones por sitio.",

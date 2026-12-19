@@ -10,6 +10,19 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in adaptive CC, per-edge health baselines and protection levels, independent browser checks, TLS samples and scoped reporting-node exceptions.
+- Per-site JSON and inbound OWASP CRS subscriptions, and administrator-managed GeoLite2 ASN / country updates with verified edge synchronization.
+- A traffic comparison view, five-second QPS and egress charts, and a full-screen protection wall with geographic event sources.
+
+### Fixed
+
+- Dynamic IP bans now page through large reports, count matching CIDR events and reflect the last expiry across edges. Active streams refresh site visibility after configuration changes.
+- Default global allow lists for the three built-in vendor networks become reference-only IP groups. Explicit access rules and manual groups retain their actions. Check those groups before upgrading if relying on an implicit allow.
+- Bound challenge counters and queue growth under load. Busy fleets now run expired-metric cleanup on schedule.
+- Correct the source-image build context for the tunnel crate and remove stale vendor copies.
+
 ## [PingWAF 0.33.39] — 2026-12-18
 
 ### Fixed

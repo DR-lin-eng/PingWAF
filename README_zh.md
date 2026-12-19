@@ -38,13 +38,15 @@
 
 <img src="./asset/readme-architecture.webp" alt="PingWAF 架构：客户端经 HTTP/HTTPS 接入边缘 Agent；每个 Agent 通过 gRPC 双向流与控制面同步规则与遥测；只有干净流量继续到源站" width="1000">
 
-控制面与数据面通过 `ControlPlane` gRPC 服务通信（定义于 [`control_plane.proto`](./pingwaf-proto/proto/control_plane.proto)），共包含 7 个 RPC：
+控制面与数据面通过 `ControlPlane` gRPC 服务通信（定义于 [`control_plane.proto`](./pingwaf-proto/proto/control_plane.proto)），主要 RPC 见下表。
 
 | RPC | 类型 | 用途 |
 | --- | --- | --- |
 | `RegisterAgent` | 一元调用 | Agent 加入集群，获取 ID 与心跳间隔 |
 | `Heartbeat` | 双向流 | 上行存活/统计/每站点证书状态，下行实时命令 |
 | `SyncRules` | 服务端流 | 策略变更时将规则包推送到 Agent |
+| `SyncAsset` | 服务端流 | 分块同步 ASN、国家库与 OWASP CRS |
+| `GetCcBaseline` | 一元调用 | 获取当前节点与站点的历史 CC 基线 |
 | `ShipLogs` | 客户端流 | 批量请求/攻击日志流式上报控制面 |
 | `ShipCertEvents` | 客户端流 | Agent 捕获的 ACME 签发事件流式上报控制面 |
 | `ShipMetrics` | 客户端流 | 批量流量指标流式上报控制面 |
@@ -68,7 +70,10 @@
 
 ### 🤖 CC 与 Bot 防护
 - **CC 防护 / 5 秒盾**——JavaScript 挑战、PoW（工作量证明）与交互式挑战，配合 HMAC 签名 clearance cookie。
-- **Bot 防护**——验证 Bot 白名单直接放行、已知浏览器 UA 放行，其余流量按配置动作处置；TLS 指纹与行为分析在路线图中。
+- **自适应 CC** 按站点学习健康流量，结合流量集中程度、源站延迟、错误率和并发积压调整处置等级。
+- **Bot 防护** 支持独立的 UA、JavaScript、OpenSSL ClientHello 指纹与行为检测。可按来源网段、方法和精确路径设置上报例外。
+- **规则订阅** 支持原生 JSON 规则及 [OWASP CRS](https://github.com/coreruleset/coreruleset) 入站规则自动更新。详见[配置与升级说明](docs/zh/user-guide.md#自适应-ccbot-与节点上报)。
+- **防护监控** 提供同期对比、过滤趋势、实时 QPS、出站流量和全屏来源地图。管理员可上传 MMDB，默认从 [P3TERX](https://github.com/P3TERX/GeoLite.mmdb) 每日更新。
 
 ### 🚦 访问控制
 - **IP 访问规则**——`block` / `allow` / `challenge` / `js_challenge`，支持 CIDR 网段、CSV 批量导入与命名规则。
