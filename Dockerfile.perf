@@ -53,7 +53,6 @@ WORKDIR /app
 
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY pingwaf-proto/proto/ pingwaf-proto/proto/
-COPY vendor/ vendor/
 
 # Copy all workspace member Cargo.toml files for dependency resolution
 COPY pingap-core/Cargo.toml pingap-core/
@@ -80,6 +79,7 @@ COPY pingwaf-profiler/Cargo.toml pingwaf-profiler/
 COPY pingwaf-system/Cargo.toml pingwaf-system/
 COPY pingwaf-server/Cargo.toml pingwaf-server/
 COPY pingwaf-agent/Cargo.toml pingwaf-agent/
+COPY pingwaf-tunnel/Cargo.toml pingwaf-tunnel/
 COPY pingwaf-waf/Cargo.toml pingwaf-waf/
 COPY pingwaf-challenge/Cargo.toml pingwaf-challenge/
 
@@ -94,24 +94,26 @@ RUN mkdir -p src && echo "fn main() {}" > src/main.rs \
        pingap-imageoptim pingap-webhook pingwaf-profiler pingwaf-system \
        pingwaf-server \
        pingwaf-agent \
-       pingwaf-waf pingwaf-challenge; do \
+       pingwaf-waf pingwaf-challenge pingwaf-tunnel; do \
        mkdir -p "$dir/src" && echo "" > "$dir/src/lib.rs"; \
     done \
     && for bench_dir in pingap-core pingap-cache pingap-util pingap-location \
        pingap-logger pingap-proxy pingap-upstream; do \
        mkdir -p "$bench_dir/benches" && echo "fn main() {}" > "$bench_dir/benches/bench.rs"; \
     done \
-    && mkdir -p pingwaf-proto/src && echo "" > pingwaf-proto/src/lib.rs
+    && mkdir -p pingwaf-proto/src pingwaf-tunnel/tests \
+    && echo "" > pingwaf-proto/src/lib.rs \
+    && echo "fn main() {}" > pingwaf-tunnel/src/main.rs \
+    && touch pingwaf-tunnel/tests/data_path.rs src/edge_main.rs
 
 # Dependency warm-up under the same profile, so the release-perf artifacts
 # (target/release-perf/) are what the cached layers carry.
 RUN cargo build --locked --profile release-perf --features full || true; \
-    ls target/release-perf/deps/*.rlib >/dev/null 2>&1 \
+    find target -name "*.rlib" -print -quit | grep -q . \
       || { echo "ERROR: dependency warm-up produced no rlib — check build log above" >&2; exit 1; }
 
 COPY src/ src/
 COPY benches/ benches/
-COPY vendor/ vendor/
 # src/plugin/admin.rs embeds dist/ via rust-embed (resolved against the root
 # crate's manifest dir /app), so the folder must exist at compile time.
 COPY dist/ dist/
@@ -139,12 +141,13 @@ COPY pingwaf-profiler/ pingwaf-profiler/
 COPY pingwaf-system/ pingwaf-system/
 COPY pingwaf-server/ pingwaf-server/
 COPY pingwaf-agent/ pingwaf-agent/
+COPY pingwaf-tunnel/ pingwaf-tunnel/
 COPY pingwaf-waf/ pingwaf-waf/
 COPY pingwaf-challenge/ pingwaf-challenge/
 
 COPY --from=frontend-builder /app/web/dist/ web/dist/
 
-RUN find . -path ./target -prune -o -path ./vendor -prune -o -name '*.rs' -print0 | xargs -0 --no-run-if-empty touch \
+RUN find . -path ./target -prune -o -name '*.rs' -print0 | xargs -0 --no-run-if-empty touch \
     && cargo build --locked --profile release-perf --bin pingwaf --features full
 
 # ─── Stage 3: Runtime ────────────────────────────────────────────────────────
