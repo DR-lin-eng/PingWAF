@@ -23,6 +23,14 @@ pub use score::{AnomalyScorer, ScoreBreakdown, ScoreClass};
 
 use serde::{Deserialize, Serialize};
 
+/// Shared event key for the console and the edge. Renaming or moving a
+/// rule keeps its event history. Query strings never participate.
+pub fn url_cc_event_id(method: &str, kind: &str, path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{method} {kind} {path}").as_bytes());
+    format!("url_cc:{}", hex::encode(&digest[..16]))
+}
+
 /// Detection level of the engine. Users trade coverage against false
 /// positives / per-request cost: `Normal` keeps detection cheap and quiet,
 /// `Strict` adds extra decoding passes, structural detectors, tighter

@@ -5067,6 +5067,39 @@ baseline, origin latency/errors and sample count, in-flight gauge,
 repetition share, estimated busiest path share and mitigations. An empty
 array means no recent report. History uses five-second windows.
 
+`signals` names the current evidence. `last_signals`, `sample.last_pressure_at`
+(Unix seconds) and `sample.last_pressure_level` preserve the last corroborated
+episode and its peak after recovery. Signal names are `surge`, `repeats`,
+`distributed`, `query_churn`, `path_scan`, `auth_rejects`, `slow`, `slow_tail`,
+`errors`, `queued` and `upstream_limit`. Occupied source, query and path
+buckets are conservative counts capped at 256. A signal alone does not
+imply an attack. Only final upstream responses supply latency, 401/403,
+404/405, 429 and 5xx samples. `observed` counts would-be interventions
+separately from `mitigated`.
+
+### GET /sites/{site_id}/challenge/url-status
+
+Requires site read access. Returns an array of `{agent_id,reported_at,items}`.
+Each item includes the saved `rule_index`, `revision`, `rule_id`, `name`,
+`method`, `path`, `match_type`, the same `sample` and signal arrays as
+above, and cumulative `ip_hits`, `rate_hits`, `inflight_hits`, `adaptive_hits`
+and `last_hit_at` (Unix seconds). A decision increments one cause counter,
+including in observation mode. Rule edits or edge restarts can reset these
+counters. Reports older than three minutes, disabled rules, unknown indices
+and obsolete policy revisions are excluded. An empty result can also mean
+the edge has not yet received or does not support the policy.
+
+### GET /sites/{site_id}/challenge/hot-paths
+
+Requires site read access. Returns `{items,truncated}` for the busiest ten
+method/path pairs in the trailing five minutes. Takes at most 20,000 recent
+access rows plus one truncation sentinel. Paths beyond 512 bytes are
+excluded. No query values, addresses or headers are returned. Each item
+contains `method`, `path`, `hits`, `ips`, `peak_rps` (busiest second),
+`filtered` (edge mitigations), `errors` (upstream 429 or 5xx), `rejected`
+(upstream 401/403/404/405) and `latency_ms` (mean, null without upstream
+responses). This read never activates a rule.
+
 ### GET /sites/{site_id}/challenge
 
 Get challenge configuration, creating a disabled default when the site never
@@ -5079,6 +5112,12 @@ saved one.
   "site_id": "6f1c…",
   "enabled": false,
   "under_attack_mode": false,
+  "adaptive_enabled": false,
+  "adaptive_enforce_extra_signals": false,
+  "adaptive_min_rps": 30,
+  "adaptive_latency_ms": 800,
+  "adaptive_error_percent": 15,
+  "url_cc_rules": [],
   "default_level": "non_interactive",
   "clearance_duration_secs": 1800,
   "rate_threshold": 100,
@@ -5126,7 +5165,10 @@ plain-text rejection into the unified JSON error envelope with the
 | `under_attack_mode` | Show the under-attack banner; setting it to `true` also forces `enabled` to `true` |
 | `default_level` | `none`, `non_interactive`, `managed` or `interactive`; other values are rejected with `400` |
 | `clearance_duration_secs` | Clearance cookie lifetime, 60–86400 seconds |
+| `url_cc_rules` | Replaces this site's entire list of up to 32 rules. Omit to keep it, send `[]` to remove all |
+| `url_cc_if_updated_at` | Optional timestamp from the GET response. An outdated write returns 409 |
 | `adaptive_enabled` | Default false, requires the challenge gate |
+| `adaptive_enforce_extra_signals` | Default false. New signals are telemetry-only for site adaptation until explicitly enabled. URL rules use their own mode |
 | `adaptive_min_rps` | Per-edge request floor, 1–10000000, default 30 |
 | `adaptive_latency_ms` | Origin latency threshold, 20–60000, default 800 |
 | `adaptive_error_percent` | Origin 5xx threshold, 1–100, default 15 |
@@ -5139,6 +5181,56 @@ plain-text rejection into the unified JSON error envelope with the
 | `issue_limit_per_min` | Challenge pages issued per host+IP per 60-second window, 1–1000000; default `120`. Over it the edge answers `429` with `x-pingwaf-mitigated: block` |
 | `verify_limit_per_min` | Solution submissions accepted per host+IP per 60-second window, 1–1000000; default `300`. Over it verification fails closed with `429` and the pending nonce is left untouched |
 
+#### URL CC rules
+
+For example, to observe a search path, supply the following complete list.
+Retain any other desired entries when replacing the list.
+
+```json
+{
+  "url_cc_rules": [
+    {
+      "name": "Search",
+      "enabled": true,
+      "method": "GET",
+      "path": "/api/search",
+      "match_type": "exact",
+      "mode": "monitor",
+      "ip_rpm": 120,
+      "max_rps": 60,
+      "max_inflight": 25,
+      "min_rps": 15
+    }
+  ]
+}
+```
+
+Every field of each rule is required. Names allow 1–100 bytes. Use a
+canonical path starting with `/` of at most 512 bytes, without a query,
+percent escapes, whitespace, fragments, backslashes or wildcards.
+`exact` compares the whole path. A `prefix` has no trailing slash except
+`/`, and matches the path plus descendants at segment boundaries. Methods
+are `*`, `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS`.
+Duplicate method, match type and path combinations return 400. The longest
+matching path wins, then exact over prefix, then a specific method over
+`*`. All matching requests for the selected rule share its counters per
+site and edge across aliases, ignoring query strings.
+
+`ip_rpm` is a 60-second client quota. `max_rps` is a fixed one-second
+aggregate quota. `max_inflight` limits concurrent work until final upstream
+headers or request teardown. `min_rps` starts adaptive evaluation for this
+scope using its own healthy baseline and the site latency and error
+thresholds. Zero switches off a limit. Enable one or more limits. The
+maximum is 1,000,000 for in-flight requests and 10,000,000 otherwise.
+
+`monitor` logs, `throttle` returns 429, and `challenge` asks eligible HTML
+navigations for browser verification. Other excess requests get 429 with
+`Retry-After` and a JSON body for API clients. Verified clearance skips
+adaptive challenges and the challenge-mode IP quota. Aggregate ceilings
+and throttle-mode hard limits remain in force. Global observation, CC
+path exemptions and reporting exceptions with `skip_cc` are respected.
+Existing site gates and explicit rate rules still operate independently.
+
 `base_difficulty`/`max_difficulty` drive adaptive proof of work: the difficulty
 starts at the base and rises per host+IP with failed verifications and with
 request volume above `rate_threshold`, capped at the max and reset by a
@@ -5148,8 +5240,8 @@ never invalidates pages already in flight. Difficulty values outside 4–28, a
 `max_difficulty` below `base_difficulty`, or a limit outside 1–1000000 are
 rejected with `400`.
 
-`exempt_paths` is an optional bypass list of path prefixes served without a
-challenge. Each entry must start with `/`, contain no whitespace or control
+`exempt_paths` matches canonical paths exactly unless the entry ends in
+`*`, which selects a prefix. Matches skip fixed, site-adaptive and URL CC. Each entry must start with `/`, contain no whitespace or control
 characters, be at most 512 characters, and the list accepts at most 100
 entries — anything else is rejected with `400`. Entries are trimmed and blank
 entries are dropped. The challenge cookie signing secret is internal to the

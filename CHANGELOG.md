@@ -12,12 +12,15 @@ verbatim for reference and attribution, and is not maintained here.
 
 ### Added
 
+- URL-level CC rules support independent per-edge limits, historical baselines, scoped monitoring, browser challenges and 429 responses. The console links recent hot paths to rules and each rule to its own security events. Migration 132 starts with no rules.
+- Correlate path diversity, query churn, upstream authentication errors, missing paths, slow responses and upstream 429s. Keep the last incident's evidence after recovery. New site signals are observation-only until explicitly enabled.
 - Opt-in adaptive CC, per-edge health baselines and protection levels, independent browser checks, TLS samples and scoped reporting-node exceptions.
 - Per-site JSON and inbound OWASP CRS subscriptions, and administrator-managed GeoLite2 ASN / country updates with verified edge synchronization.
 - A traffic comparison view, five-second QPS and egress charts, and a full-screen protection wall with geographic event sources.
 
 ### Fixed
 
+- Finish origin timing before response plugins read it, so CC detection receives actual latency. Adapt traffic geography and ASN rankings to the available panel width.
 - Dynamic IP bans now page through large reports, count matching CIDR events and reflect the last expiry across edges. Active streams refresh site visibility after configuration changes.
 - Default global allow lists for the three built-in vendor networks become reference-only IP groups. Explicit access rules and manual groups retain their actions. Check those groups before upgrading if relying on an implicit allow.
 - Bound challenge counters and queue growth under load. Busy fleets now run expired-metric cleanup on schedule.

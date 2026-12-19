@@ -70,7 +70,8 @@
 
 ### 🤖 CC 与 Bot 防护
 - **CC 防护 / 5 秒盾**——JavaScript 挑战、PoW（工作量证明）与交互式挑战，配合 HMAC 签名 clearance cookie。
-- **自适应 CC** 按站点学习健康流量，结合流量集中程度、源站延迟、错误率和并发积压调整处置等级。
+- **自适应 CC** 按站点和 URL 学习健康流量，结合来源分布、路径扫描、认证拒绝、慢请求、源站 429/5xx 与积压逐级处置。
+- **[URL 级 CC](docs/zh/user-guide.md#url-级-cc-防护)** 从热门路径配置单 IP、总 QPS、在途请求和自适应阈值，支持观察、限流和浏览器质询。
 - **Bot 防护** 支持独立的 UA、JavaScript、OpenSSL ClientHello 指纹与行为检测。可按来源网段、方法和精确路径设置上报例外。
 - **规则订阅** 支持原生 JSON 规则及 [OWASP CRS](https://github.com/coreruleset/coreruleset) 入站规则自动更新。详见[配置与升级说明](docs/zh/user-guide.md#自适应-ccbot-与节点上报)。
 - **防护监控** 提供同期对比、过滤趋势、实时 QPS、出站流量和全屏来源地图。管理员可上传 MMDB，默认从 [P3TERX](https://github.com/P3TERX/GeoLite.mmdb) 每日更新。

@@ -1,8 +1,8 @@
 //! Shared, bounded evidence for bot classification and adaptive CC.
 use super::*;
 use pingwaf_agent::cache::{
-    ChallengeConfig,
-    adaptive::{InFlight, Meter},
+    adaptive::{Evidence, InFlight, Meter, labels},
+    url_cc::{Policies, Route},
 };
 use std::sync::Mutex;
 
@@ -50,99 +50,192 @@ impl Exception {
 }
 
 pub(super) struct Adaptive {
-    meter: Arc<Meter>,
-    config: ChallengeConfig,
+    meter: Option<Arc<Meter>>,
+    urls: Option<Arc<Policies>>,
+    config: pingwaf_agent::cache::ChallengeConfig,
+}
+
+pub(super) struct Scope<'a> {
+    site: &'a Adaptive,
+    route: Option<&'a Route>,
+}
+
+pub(super) struct Decision {
+    pub challenge: bool,
+    pub observe: bool,
+    pub retry_after: u64,
+    pub rule_id: String,
+    pub name: String,
+    pub detail: String,
 }
 
 impl Adaptive {
     pub(super) fn build(site: &CacheSiteRules) -> Option<Self> {
-        let config = site
-            .challenge_config
-            .as_ref()
-            .filter(|c| c.enabled && c.adaptive_cc.is_some())?;
-        let meter = PingWafAgent::instance()?
-            .rule_cache
-            .adaptive_meter(&site.site_id);
+        let config = site.challenge_config.as_ref().filter(|c| {
+            c.enabled && (c.adaptive_cc.is_some() || c.url_cc.is_some())
+        })?;
+        let agent = PingWafAgent::instance()?;
+        let cache = &agent.rule_cache;
         Some(Self {
-            meter,
+            meter: config
+                .adaptive_cc
+                .map(|_| cache.adaptive_meter(&site.site_id)),
+            urls: config
+                .url_cc
+                .as_ref()
+                .map(|policy| cache.url_policies(&site.site_id, policy)),
             config: config.clone(),
         })
     }
-    pub(super) fn applies(&self, path: &str) -> bool {
-        !pingwaf_challenge::js_challenge::is_exempt_path(
+    // Do the lookup before collecting any visitor signals. A site that
+    // protects only /orders incurs no per-IP accounting on unrelated URLs.
+    pub(super) fn select(&self, req: &RequestData) -> Option<Scope<'_>> {
+        if pingwaf_challenge::js_challenge::is_exempt_path(
             &self.config.exempt_paths,
-            path,
-        )
+            &req.path,
+        ) {
+            return None;
+        }
+        let route = self
+            .urls
+            .as_ref()
+            .and_then(|p| p.find(&req.method, &req.path));
+        (self.meter.is_some() || route.is_some())
+            .then_some(Scope { site: self, route })
     }
+}
 
+impl Scope<'_> {
     pub(super) fn assess(
         &self,
+        req: &RequestData,
         signals: &Signals,
         ctx: &mut Ctx,
         observe: bool,
-    ) -> Option<Mitigation> {
-        let cfg = self.config.adaptive_cc?;
-        let repeated = signals.repeats >= 12 || signals.hits >= 50;
-        let level =
-            self.meter.record(cfg, signals.key, signals.route, repeated);
-        let overloaded_route =
-            level >= 3 && !signals.has_session && self.meter.hot(signals.route);
-        // API writes can never solve an HTML challenge. Leave occasional
-        // requests alone, shed repeated requests with a short Retry-After.
-        let mitigation = if level >= 2
-            && signals.html
-            && !signals.cleared
-            && (repeated || overloaded_route)
-        {
-            Some(Mitigation::Challenge)
-        } else if level >= 2
-            && !signals.cleared
-            && (signals.hits >= 100
-                || signals.repeats >= if level >= 3 { 12 } else { 30 }
-                || (overloaded_route && signals.read && self.meter.shed_read()))
-        {
-            Some(Mitigation::Throttle)
-        } else {
-            None
+    ) -> [Option<Decision>; 2] {
+        let evidence = Evidence {
+            source: signals.has_source.then_some(signals.key),
+            route: signals.route,
+            query: (!req.query.is_empty()).then(|| HASH.hash_one(&req.query)),
+            repeated: signals.repeats >= 12 || signals.hits >= 50,
         };
-        if mitigation.is_none() || observe {
+        let mut tracked: [Option<InFlight>; 2] = [None, None];
+        let mut decisions = [None, None];
+        if let Some(route) = self.route {
+            let admission = route.admit(
+                evidence,
+                signals.html,
+                signals.read,
+                signals.cleared,
+                observe,
+            );
+            if let Some(hit) = admission.decision {
+                decisions[0] = Some(Decision {
+                    challenge: hit.challenge,
+                    observe: hit.observe,
+                    retry_after: hit.retry_after,
+                    rule_id: route.event_id.clone(),
+                    name: format!("URL CC · {}", route.rule.name),
+                    detail: format!(
+                        "{}; {} {} {}; signals={}",
+                        hit.cause.label(),
+                        route.rule.method,
+                        route.rule.match_type,
+                        route.rule.path,
+                        labels(route.meter.flags()).join(",")
+                    ),
+                });
+                // Only requests admitted by URL limits reach site metrics.
+                // An observed decision must never suppress site enforcement.
+                if !hit.observe {
+                    return decisions;
+                }
+            }
+            tracked[0] = admission.guard;
+        }
+        if let (Some(meter), Some(cfg)) =
+            (&self.site.meter, self.site.config.adaptive_cc)
+        {
+            let level = meter.record(cfg, evidence);
+            let overloaded_route =
+                level >= 3 && !signals.has_session && meter.hot(signals.route);
+            let challenge =
+                signals.html && (evidence.repeated || overloaded_route);
+            let throttle = signals.hits >= 100
+                || signals.repeats >= if level >= 3 { 12 } else { 30 }
+                || (overloaded_route
+                    && signals.read
+                    && !challenge
+                    && meter.shed_read());
+            if level >= 2 && !signals.cleared && (challenge || throttle) {
+                decisions[1] = Some(Decision {
+                    challenge,
+                    observe,
+                    retry_after: 5,
+                    rule_id: "adaptive_cc".into(),
+                    name: "Adaptive CC".into(),
+                    detail: format!(
+                        "adaptive CC level {level}; signals={}",
+                        labels(meter.flags()).join(",")
+                    ),
+                });
+                if !observe {
+                    meter.mitigated();
+                    return decisions;
+                }
+                meter.observed();
+            }
+            tracked[1] = Some(meter.track(signals.key, cfg.latency_ms));
+        }
+        if tracked.iter().any(Option::is_some) {
             ctx.features
                 .get_or_insert_with(Default::default)
                 .plugin_state
                 .get_or_insert_with(Default::default)
-                .insert(TRACK, Box::new(self.meter.track(signals.key)));
-        } else {
-            self.meter.mitigated();
+                .insert(TRACK, Box::new(tracked));
         }
-        mitigation
+        decisions
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Mitigation {
-    Challenge,
-    Throttle,
-}
-
 pub(super) fn record_origin(ctx: &mut Ctx, status: u16) {
-    let Some(guard) = ctx
+    let Some(guards) = ctx
         .features
         .as_mut()
         .and_then(|f| f.plugin_state.as_mut())
         .and_then(|states| states.remove(TRACK))
-        .and_then(|guard| guard.downcast::<InFlight>().ok())
+        .and_then(|item| item.downcast::<[Option<InFlight>; 2]>().ok())
     else {
         return;
     };
-    guard.response(
-        status,
-        ctx.timing.upstream_processing.map(|v| v.max(0) as u64),
-    );
+    for guard in guards.iter().flatten() {
+        guard.response(
+            status,
+            ctx.timing.upstream_processing.map(|v| v.max(0) as u64),
+        );
+    }
+}
+
+/// A background/API request must not receive a browser verification page.
+pub(super) fn rate_response(
+    document: bool,
+    request_id: &str,
+    retry_after: u64,
+) -> HttpResponse {
+    if document {
+        return rate_limit_page(request_id, "Too many requests", retry_after);
+    }
+    HttpResponse::builder(http::StatusCode::TOO_MANY_REQUESTS)
+        .body(serde_json::json!({"error":"rate_limited","retry_after":retry_after,"request_id":request_id}).to_string())
+        .header((http::header::CONTENT_TYPE,HeaderValue::from_static("application/json")))
+        .header((http::header::RETRY_AFTER,HeaderValue::from_str(&retry_after.to_string()).unwrap_or(HeaderValue::from_static("5"))))
+        .no_store().finish()
 }
 
 #[derive(Default)]
 pub(super) struct Signals {
     pub key: u64,
+    pub has_source: bool,
     pub hits: u32,
     pub route: u64,
     pub read: bool,
@@ -206,35 +299,37 @@ impl Signals {
         req: &RequestData,
         ip: Option<IpAddr>,
         ctx: &Ctx,
+        scope: Option<&Scope<'_>>,
+        bot: Option<&BotPolicy>,
     ) -> Self {
         let mut s = Self::default();
-        let methods = site.bot.as_ref().map(|b| &b.methods);
+        let methods = bot.map(|b| &b.methods);
         if methods.is_some_and(|m| m.tls_fingerprint)
             && !site.proxy_trust.enabled
         {
             s.tls = ctx.conn.tls_client_hello;
         }
-        if (site.adaptive.is_some()
-            || methods.is_some_and(|m| m.behavioral_analysis))
-            && let Some(ip) = ip
-        {
-            s.key = HASH.hash_one((site_id, ip.to_canonical()));
-            let path = HASH.hash_one((&req.method, &req.path));
-            s.route = path;
+        let count_visits = scope.is_some_and(|c| c.site.meter.is_some())
+            || methods.is_some_and(|m| m.behavioral_analysis);
+        if scope.is_some() || count_visits {
+            s.route = HASH.hash_one((&req.method, &req.path));
             s.read = matches!(req.method.as_str(), "GET" | "HEAD");
-            let mut group = VISITORS[s.key as usize % VISITORS.len()]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let v = hit(&mut group, s.key, path, unix_now());
-            s.hits = v.hits;
-            s.repeats = v.repeats;
+            if let Some(ip) = ip {
+                s.key = HASH.hash_one((site_id, ip.to_canonical()));
+                s.has_source = true;
+                if count_visits {
+                    let mut group = VISITORS[s.key as usize % VISITORS.len()]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let v = hit(&mut group, s.key, s.route, unix_now());
+                    s.hits = v.hits;
+                    s.repeats = v.repeats;
+                }
+            }
         }
-        if site.adaptive.is_some()
+        if scope.is_some()
             || methods.is_some_and(|m| m.js_detection)
-            || site
-                .bot
-                .as_ref()
-                .is_some_and(|b| b.action == BotAction::Challenge)
+            || bot.is_some_and(|b| b.action == BotAction::Challenge)
         {
             s.cleared =
                 clearance_valid(clearance_cookie(&req.headers), &req.host);
@@ -307,6 +402,29 @@ mod tests {
             assert_eq!(hit(&mut group, key, 3, 110).hits, 1);
         }
     }
+    #[test]
+    fn rate_response_preserves_api_contract() {
+        let response = rate_response(false, "qa-1", 7);
+        assert_eq!(response.status, http::StatusCode::TOO_MANY_REQUESTS);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["request_id"], "qa-1");
+        assert_eq!(body["retry_after"], 7);
+        let headers = response.headers.unwrap();
+        assert!(
+            headers
+                .iter()
+                .any(|(name, val)| name == http::header::RETRY_AFTER
+                    && val == "7")
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|(name, val)| name == http::header::CONTENT_TYPE
+                    && val == "application/json")
+        );
+    }
+
     #[test]
     fn js_probe_excludes_writes_api_and_assets() {
         let mut req = RequestData::new("GET", "/");

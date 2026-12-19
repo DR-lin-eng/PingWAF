@@ -1,0 +1,75 @@
+.traffic-origins { container: origins / inline-size; }
+.traffic-geography { container: geography / inline-size; }
+.traffic-asns { container: networks / inline-size; }
+.traffic-origin-panels,
+.traffic-geo-grid {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.5rem;
+}
+.traffic-geo-grid { align-items: center; }
+.traffic-geo-grid > * { min-width: 0; }
+@container origins (38rem <= width < 69rem) {
+  .traffic-geo-grid > :first-child:not(.fixed) { max-width: 19rem; justify-self: center; width: 100%; }
+  .traffic-country-list ul { max-height: 19rem; }
+  .traffic-asn-body td { padding-block: .375rem; }
+}
+@container origins (min-width: 69rem) {
+  .traffic-origin-panels { grid-template-columns: minmax(0, 1.38fr) minmax(28rem, 1fr); }
+}
+@container geography (min-width: 38rem) {
+  .traffic-geo-grid { grid-template-columns: minmax(0, min(44%, 22.5rem)) minmax(0, 1fr); }
+}
+.traffic-country-list { container: countries / inline-size; }
+.country-grid {
+  display: grid;
+  grid-template-columns: 1.25rem minmax(0, 1fr) 4.5rem minmax(3rem, 29%) .75rem;
+  align-items: center;
+  gap: .5rem;
+}
+@container countries (max-width: 22rem) {
+  .country-grid { grid-template-columns: 1.25rem minmax(0, 1fr) 4.5rem 3.25rem; gap: .375rem; }
+  .country-grid > :nth-child(5), .country-bar { display: none; }
+}
+@container countries (max-width: 16rem) {
+  .country-grid { grid-template-columns: minmax(0,1fr) 4.5rem 3.25rem; }
+  .country-grid > :first-child { display: none; }
+}
+.traffic-asn-body { padding: .625rem 1rem 1rem; }
+.traffic-asn-body [role="region"] { max-height: 26rem; overflow-y: auto; overscroll-behavior: contain; }
+.traffic-asn-body table { table-layout: fixed; }
+.traffic-asn-body th { position: sticky; top: 0; z-index: 1; background: var(--color-bg-recessed); }
+.traffic-asn-body :is(td, th) { padding-inline: .625rem; }
+@container networks (min-width: 27.501rem) {
+  .traffic-asn-body th:nth-child(2) { width: 7.875rem; }
+  .traffic-asn-body th:nth-child(3) { width: 7rem; }
+  .traffic-asn-body th:nth-child(4) { width: clamp(5.5rem, 26cqi, 13rem); }
+}
+@container networks (max-width: 33rem) {
+  .traffic-asn-body :is(td, th) { padding-inline: .5rem; }
+  .asn-bar { display: none; }
+}
+@container networks (27.5rem < width <= 33rem) {
+  .traffic-asn-body th:nth-child(2) { width: 6.5rem; }
+  .traffic-asn-body th:nth-child(3) { width: 6rem; }
+  .traffic-asn-body th:nth-child(4) { width: 5rem; }
+}
+/* Keep all four sort controls. Stack the AS number under its network when
+   the actual panel is narrow, including in a split or zoomed window. */
+@container networks (max-width: 27.5rem) {
+  .traffic-asn-body { padding: .5rem; }
+  .traffic-asn-body :is(table, thead, tbody) { display: block; }
+  .traffic-asn-body thead { position: sticky; top: 0; z-index: 1; }
+  .traffic-asn-body tr {
+    display: grid;
+    align-items: center;
+    grid-template-columns: minmax(0, 1fr) 5.5rem 4.625rem;
+    padding-block: .375rem;
+  }
+  .traffic-asn-body tr > :is(td, th) { border: 0; min-width: 0; padding: .125rem .375rem; }
+  .traffic-asn-body tr > :nth-child(2) { grid-row: 2; grid-column: 1; }
+  .traffic-asn-body tr > :nth-child(3) { grid-area: 1 / 2 / 3 / 3; }
+  .traffic-asn-body tr > :nth-child(4) { grid-area: 1 / 3 / 3 / 4; }
+  .traffic-asn-body td:nth-child(2) span { font-size: .6875rem; }
+}

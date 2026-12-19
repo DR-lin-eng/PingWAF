@@ -1,3 +1,4 @@
+import './traffic-origins.css'
 import { useMemo, useState, type ReactNode } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
@@ -546,83 +547,88 @@ export function TrafficPanels({ siteId }: { siteId?: string }) {
             </CardBody>
           </Card>
 
-          {/* Geographic distribution (2/3) beside the ASN ranking (1/3): the
-              globe is the widest single visual on the page, and the network
-              table is the natural companion — which continent/network the
-              requests come from, side by side. */}
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-            <Card className="lg:col-span-2">
-              <CardHeader
-                title={t('pages.traffic.geoMap.title')}
-                description={
-                  scoped
-                    ? t('pages.traffic.geoMap.hintSite')
-                    : t('pages.traffic.geoMap.hint')
-                }
-                action={<Globe weight="duotone" className="h-4 w-4 text-fg-subtle" />}
-              />
-              <CardBody>
-                {geoStatsQuery.isPending && !geoStatsQuery.data ? (
-                  <div className="h-64 animate-pulse rounded-lg bg-recessed" />
-                ) : geoStatsQuery.isError ? (
-                  <ErrorState
-                    error={geoStatsQuery.error}
-                    onRetry={() => geoStatsQuery.refetch()}
-                    retrying={geoStatsQuery.isFetching}
-                  />
-                ) : countryRows.length === 0 ? (
-                  <EmptyState
-                    className="border-0 py-10"
-                    icon={<Globe weight="duotone" className="h-8 w-8" />}
-                    title={t('common.noData')}
-                  />
-                ) : (
-                  <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,360px)_minmax(0,1fr)]">
-                    <GlobeChart data={geoStats} />
-                    <CountryTrafficList
-                      rows={countryRows}
-                      onSelect={(code) =>
-                        drillDown('access', `country:${code}`, geoHours)
-                      }
-                    />
-                  </div>
-                )}
-              </CardBody>
-            </Card>
-
-            {/* ASN ranking — which networks the traffic comes from */}
-            <Card>
-              <CardHeader
-                title={t('pages.traffic.topAsns')}
-                description={t('pages.traffic.topAsnsHint')}
-                action={canManageDatabases ? (
-                  <Link to="/settings#geo-databases" className="inline-flex items-center gap-1 text-sm font-medium text-brand hover:underline">
-                    <Buildings weight="duotone" className="h-4 w-4 shrink-0" />
-                    {t('geoDb.title')} ↗
-                  </Link>
-                ) : <Buildings weight="duotone" className="h-4 w-4 text-fg-subtle" />}
-              />
-              <CardBody className="p-0">
-                <TopAsnsTable
-                  rows={data?.topAsns}
-                  totalRequests={summary?.requests}
-                  // `!data` rather than `isPending`: the card renders before the
-                  // first response arrives, so it shows the skeleton then and
-                  // keeps the rows on every later background refetch.
-                  loading={!data}
-                  error={overviewQuery.error}
-                  onRetry={() => void overviewQuery.refetch()}
-                  emptyTitle={t('common.noData')}
-                  emptyDescription={t('pages.traffic.topAsnsEmpty')}
+          {/* Use the available panel width, including the sidebar and zoom. */}
+          <section className="traffic-origins min-w-0">
+            <div className="traffic-origin-panels">
+              <Card className="traffic-geography min-w-0">
+                <CardHeader
+                  title={t('pages.traffic.geoMap.title')}
+                  description={
+                    scoped
+                      ? t('pages.traffic.geoMap.hintSite')
+                      : t('pages.traffic.geoMap.hint')
+                  }
+                  action={<Globe weight="duotone" className="h-4 w-4 text-fg-subtle" />}
                 />
-              </CardBody>
-            </Card>
-          </div>
+                <CardBody>
+                  {geoStatsQuery.isPending && !geoStatsQuery.data ? (
+                    <div className="h-64 animate-pulse rounded-lg bg-recessed" />
+                  ) : geoStatsQuery.isError ? (
+                    <ErrorState
+                      error={geoStatsQuery.error}
+                      onRetry={() => geoStatsQuery.refetch()}
+                      retrying={geoStatsQuery.isFetching}
+                    />
+                  ) : countryRows.length === 0 ? (
+                    <EmptyState
+                      className="border-0 py-10"
+                      icon={<Globe weight="duotone" className="h-8 w-8" />}
+                      title={t('common.noData')}
+                    />
+                  ) : (
+                    <div className="traffic-geo-grid">
+                      <GlobeChart data={geoStats} />
+                      <CountryTrafficList
+                        rows={countryRows}
+                        onSelect={(code) =>
+                          drillDown('access', `country:${code}`, geoHours)
+                        }
+                      />
+                    </div>
+                  )}
+                </CardBody>
+              </Card>
+
+              <Card className="traffic-asns min-w-0">
+                <CardHeader className="flex-col gap-1">
+                  <div className="w-full">
+                    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                      <h3 className="text-[15px] font-semibold text-fg-strong">{t('pages.traffic.topAsns')}</h3>
+                      {canManageDatabases ? (
+                        <Link to="/settings#geo-databases" className="inline-flex items-center gap-1 text-sm font-medium text-brand hover:underline">
+                          <Buildings weight="duotone" className="h-4 w-4 shrink-0" />
+                          {t('geoDb.title')} ↗
+                        </Link>
+                      ) : <Buildings weight="duotone" className="h-4 w-4 text-fg-subtle" />}
+                    </div>
+                    <p className="mt-0.5 text-[13px] leading-relaxed text-fg-subtle">{t('pages.traffic.topAsnsHint')}</p>
+                  </div>
+                </CardHeader>
+                <div className="traffic-asn-body">
+                  <TopAsnsTable
+                    rows={data?.topAsns}
+                    totalRequests={summary?.requests}
+                    // `!data` rather than `isPending`: the card renders before the
+                    // first response arrives, so it shows the skeleton then and
+                    // keeps the rows on every later background refetch.
+                    loading={!data}
+                    error={overviewQuery.error}
+                    onRetry={() => void overviewQuery.refetch()}
+                    emptyTitle={t('common.noData')}
+                    emptyDescription={t('pages.traffic.topAsnsEmpty')}
+                  />
+                </div>
+              </Card>
+            </div>
+          </section>
 
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
             {/* Top paths */}
             <Card>
-              <CardHeader title={t('pages.traffic.topPaths')} />
+              <CardHeader title={t('pages.traffic.topPaths')} action={siteId && (
+                <Link to={`/sites/${siteId}/security/protection?tab=cc&urls=hot`}
+                  className="text-[13px] font-medium text-brand hover:underline">{t('urlCc.title')} ↗</Link>
+              )} />
               <CardBody>
                 {pathData.length === 0 ? (
                   <EmptyState className="border-0 py-8" title={t('common.noData')} />

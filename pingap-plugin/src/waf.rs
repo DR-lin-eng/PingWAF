@@ -4610,6 +4610,13 @@ impl WafPlugin {
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
         let response_status = match verdict.action {
+            WafAction::Block
+                if verdict.enforced_rule_id.as_deref().is_some_and(|id| {
+                    id == "adaptive_cc" || id.starts_with("url_cc:")
+                }) =>
+            {
+                429
+            },
             WafAction::Block => 403,
             WafAction::Challenge => 503,
             _ => 0,
@@ -6043,12 +6050,10 @@ impl Plugin for WafPlugin {
         let adaptive = context
             .as_ref()
             .and_then(|site| site.adaptive.as_ref())
-            .filter(|a| {
-                !skip_cc
-                    && !bypasses("challenge")
-                    && !bypasses("rate_limit")
-                    && a.applies(&path)
-            });
+            .filter(|_| {
+                !skip_cc && !bypasses("challenge") && !bypasses("rate_limit")
+            })
+            .and_then(|a| a.select(&request_data));
         let signals = context
             .as_ref()
             .filter(|_| bot.is_some() || adaptive.is_some())
@@ -6059,6 +6064,8 @@ impl Plugin for WafPlugin {
                     &request_data,
                     client_addr,
                     ctx,
+                    adaptive.as_ref(),
+                    bot,
                 )
             })
             .unwrap_or_default();
@@ -6134,35 +6141,37 @@ impl Plugin for WafPlugin {
             }
         }
 
-        if let Some(mitigation) =
-            adaptive.and_then(|a| a.assess(&signals, ctx, observe))
+        for decision in adaptive
+            .map(|a| a.assess(&request_data, &signals, ctx, observe))
+            .into_iter()
+            .flatten()
+            .flatten()
         {
-            let challenge = mitigation == traffic::Mitigation::Challenge;
+            let challenge = decision.challenge;
             let action = if challenge {
                 WafAction::Challenge
             } else {
                 WafAction::Block
             };
-            let reason = "adaptive CC: sustained anomalous traffic";
-            if observe {
+            if decision.observe {
                 Self::log_observed(
                     &site_id,
                     &request_id,
                     &host,
                     &request_data,
                     action,
-                    "adaptive_cc",
-                    reason,
-                    "Adaptive CC",
+                    &decision.rule_id,
+                    &decision.detail,
+                    &decision.name,
                     "rate_limit",
                 );
             } else {
                 let verdict = WafVerdict {
                     action,
                     score: 0,
-                    matched_rules: vec!["adaptive_cc".into()],
-                    enforced_rule_id: Some("adaptive_cc".into()),
-                    details: reason.into(),
+                    matched_rules: vec![decision.rule_id.clone()],
+                    enforced_rule_id: Some(decision.rule_id),
+                    details: decision.detail,
                     breakdown: ScoreBreakdown::clean(),
                 };
                 Self::log_event(
@@ -6171,7 +6180,7 @@ impl Plugin for WafPlugin {
                     &host,
                     &request_data,
                     &verdict,
-                    "Adaptive CC",
+                    &decision.name,
                     "rate_limit",
                 );
                 let (response, challenged) = if challenge {
@@ -6194,7 +6203,14 @@ impl Plugin for WafPlugin {
                     let challenged = outcome.is_challenge();
                     (outcome.into_response(), challenged)
                 } else {
-                    (rate_limit_page(&request_id, reason, 5), false)
+                    (
+                        traffic::rate_response(
+                            signals.html,
+                            &request_id,
+                            decision.retry_after,
+                        ),
+                        false,
+                    )
                 };
                 let response = stamp_mitigated(response, challenged);
                 backfill_pending_facts(&request_id, &request_data);

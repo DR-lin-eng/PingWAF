@@ -14,6 +14,8 @@ pub struct Model {
     pub site_id: Uuid,
     pub enabled: bool,
     pub under_attack_mode: bool,
+    pub url_cc_rules: Json,
+    pub adaptive_enforce_extra_signals: bool,
     pub adaptive_enabled: bool,
     pub adaptive_min_rps: i32,
     pub adaptive_latency_ms: i32,

@@ -87,19 +87,22 @@ export const Switch = forwardRef<HTMLButtonElement, SwitchProps>(
         disabled={disabled}
         onClick={toggle}
         className={cn(
-          'relative inline-flex shrink-0 items-center rounded-full border transition-colors duration-200',
-          dims.track,
-          isOn ? 'border-transparent bg-brand' : 'border-line bg-fill',
+          'pw-touch-target inline-flex shrink-0 items-center justify-center rounded-full',
           disabled && 'cursor-not-allowed opacity-50',
         )}
       >
-        <span
-          className={cn(
-            'pointer-events-none absolute left-0.5 inline-block rounded-full bg-white shadow-sm transition-transform duration-200',
+        {/* The touch target can grow to 44px without stretching the track. */}
+        <span aria-hidden className={cn(
+          'pointer-events-none relative inline-flex shrink-0 items-center rounded-full border transition-colors duration-200',
+          dims.track,
+          isOn ? 'border-transparent bg-brand' : 'border-line bg-fill',
+        )}>
+          <span className={cn(
+            'absolute left-px inline-block rounded-full bg-white shadow-sm transition-transform duration-200',
             dims.thumb,
             isOn ? dims.translate : 'translate-x-0',
-          )}
-        />
+          )} />
+        </span>
       </button>
     )
 

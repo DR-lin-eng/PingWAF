@@ -2452,6 +2452,7 @@ cookie_secret = "test-secret"
                 issue_limit_per_minute: 120,
                 verify_limit_per_minute: 300,
                 adaptive_cc: None,
+                url_cc: None,
             }),
             vec![proto::PathException {
                 id: "rate-api".to_string(),
@@ -2504,6 +2505,7 @@ cookie_secret = "test-secret"
                 issue_limit_per_minute: 120,
                 verify_limit_per_minute: 300,
                 adaptive_cc: None,
+                url_cc: None,
             }))
             .await;
         let plugin = ChallengePlugin::new(
@@ -2557,6 +2559,7 @@ cookie_secret = "test-secret"
                 issue_limit_per_minute: 120,
                 verify_limit_per_minute: 300,
                 adaptive_cc: None,
+                url_cc: None,
             }))
             .await;
         let plugin = ChallengePlugin::new(
@@ -2828,6 +2831,7 @@ cookie_secret = "test-secret"
             issue_limit_per_minute: issue_limit,
             verify_limit_per_minute: verify_limit,
             adaptive_cc: None,
+            url_cc: None,
         }
     }
 
