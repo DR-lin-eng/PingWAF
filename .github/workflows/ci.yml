@@ -360,7 +360,8 @@ jobs:
     name: Release binary (pingwaf, full)
     needs: [changes, web]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    # Keep glibc compatible with the Debian trixie runtime image.
+    runs-on: ubuntu-24.04
     env:
       # Same reason as in the rust job: pingwaf-proto/build.rs honours PROTOC.
       PROTOC: /usr/bin/protoc
@@ -402,6 +403,14 @@ jobs:
       # so a release-profile regression is caught on main, not at tag time.
       - name: Build (release, pingwaf-agent, full, edge)
         run: cargo build --locked --release --bin pingwaf-agent --features full,edge
+
+      - name: Verify binary revision and record deployment checksums
+        run: |
+          set -euo pipefail
+          test -s web/dist/index.html
+          target/release/pingwaf --version | tee "$RUNNER_TEMP/pingwaf-version"
+          grep -F "($GITHUB_SHA, tls=openssl)" "$RUNNER_TEMP/pingwaf-version"
+          sha256sum target/release/pingwaf web/dist/index.html
 
       - name: Upload release binary for :main image
         uses: actions/upload-artifact@v4
@@ -454,11 +463,14 @@ jobs:
   docker:
     name: Docker build & push :main
     needs: release-binary
+    # Forks consume the verified binary above. Never publish a fork's
+    # main branch to the upstream repository's hard-coded GHCR namespace.
     # `needs` alone would skip this on a docs-only push; state the condition
     # so a future change to the dependency list cannot make it run without an
     # artifact.
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.repository == 'shuaiZend/PingWAF' &&
       needs.release-binary.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
