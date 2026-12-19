@@ -19,6 +19,7 @@ pub mod adaptive;
 pub mod assets;
 mod auto_ban;
 mod persist;
+pub mod url_cc;
 
 use auto_ban::AutoBanCounters;
 
@@ -1031,6 +1032,8 @@ pub struct ChallengeConfig {
     pub under_attack_mode: bool,
     #[serde(default)]
     pub adaptive_cc: Option<proto::AdaptiveCcConfig>,
+    #[serde(default)]
+    pub url_cc: Option<proto::UrlCcPolicy>,
     pub default_level: ChallengeLevel,
     pub clearance_duration_seconds: u32,
     pub exempt_paths: Vec<String>,
@@ -1643,6 +1646,7 @@ pub struct RuleCache {
     /// In-memory rule storage (fast, lock-free reads via ArcSwap)
     inner: ArcSwap<CachedRules>,
     adaptive: DashMap<String, Arc<adaptive::Meter>>,
+    url_cc: DashMap<String, Arc<url_cc::Policies>>,
     pub assets: assets::Assets,
     hello: DashMap<String, Arc<arc_swap::ArcSwapOption<[u8; 32]>>>,
     /// Dynamically blocked IPs: key = "site_id:ip"
@@ -1702,6 +1706,7 @@ impl RuleCache {
         let cache = Arc::new(Self {
             inner: ArcSwap::new(Arc::new(CachedRules::default())),
             adaptive: DashMap::new(),
+            url_cc: DashMap::new(),
             assets: assets::Assets::default(),
             hello: DashMap::new(),
             blocked_ips: DashMap::new(),
@@ -1863,6 +1868,13 @@ impl RuleCache {
                         .is_some_and(|b| b.enabled && b.methods.tls_fingerprint)
             })
         });
+        self.url_cc.retain(|id, _| {
+            rules.sites.get(id.as_str()).is_some_and(|s| {
+                s.challenge_config
+                    .as_ref()
+                    .is_some_and(|c| c.enabled && c.url_cc.is_some())
+            })
+        });
         self.adaptive.retain(|id, _| {
             rules.sites.get(id.as_str()).is_some_and(|s| {
                 s.challenge_config
@@ -1902,7 +1914,18 @@ impl RuleCache {
                     self.adaptive_meter(site_id)
                         .snapshot(cfg, site.observation_mode)
                 });
+            let url_cc = site
+                .challenge_config
+                .as_ref()
+                .filter(|c| c.enabled)
+                .and_then(|c| c.url_cc.as_ref())
+                .map(|cfg| {
+                    self.url_policies(site_id, cfg)
+                        .snapshot(site.observation_mode)
+                })
+                .unwrap_or_default();
             out.push(proto::SiteStatus {
+                url_cc,
                 tls_client_hello: self
                     .hello
                     .get(site_id.as_ref())
@@ -2129,6 +2152,7 @@ impl RuleCache {
             Arc::new(updated)
         });
 
+        self.sync_url_cc(&site_id, &site_rules);
         info!(site_id = %site_id, domain = %domain, "Updated rule cache from bundle");
 
         // The bundle may have changed a site's cache rules, so the per-domain
@@ -2357,6 +2381,11 @@ impl RuleCache {
         // Sites the control plane deleted lose every dynamic block — the
         // entries would otherwise linger until expiry and reload from disk.
         let current = self.inner.load();
+        self.url_cc
+            .retain(|id, _| current.sites.contains_key(id.as_str()));
+        for (id, site) in &current.sites {
+            self.sync_url_cc(id, site);
+        }
         for id in previous.keys() {
             if !current.sites.contains_key(id.as_str()) {
                 self.clear_site_blocks(id);
@@ -3850,6 +3879,7 @@ impl RuleCache {
             enabled: c.enabled,
             under_attack_mode: c.under_attack_mode,
             adaptive_cc: c.adaptive_cc,
+            url_cc: c.url_cc.clone(),
             default_level: ChallengeLevel::from(c.default_level),
             clearance_duration_seconds: c.clearance_duration_seconds,
             exempt_paths: c.exempt_paths.clone(),

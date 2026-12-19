@@ -49,6 +49,8 @@ pub struct UpdateChallengeRequest {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub under_attack_mode: Option<bool>,
+    pub url_cc_rules: Option<Vec<pingwaf_proto::UrlCcRule>>,
+    pub url_cc_if_updated_at: Option<chrono::DateTime<chrono::Utc>>,
     pub adaptive_enabled: Option<bool>,
     pub adaptive_min_rps: Option<i32>,
     pub adaptive_latency_ms: Option<i32>,
@@ -87,6 +89,14 @@ pub fn routes() -> Router<AppState> {
             get(get_challenge).put(update_challenge),
         )
         .route("/sites/{site_id}/challenge/status", get(status))
+        .route(
+            "/sites/{site_id}/challenge/url-status",
+            get(super::url_cc::status),
+        )
+        .route(
+            "/sites/{site_id}/challenge/hot-paths",
+            get(super::url_cc::hot_paths),
+        )
 }
 
 async fn status(
@@ -140,6 +150,10 @@ async fn update_challenge(
         if uam {
             active.enabled = Set(true);
         }
+    }
+    if let Some(rules) = payload.url_cc_rules {
+        super::url_cc::validate(&rules).map_err(ApiError::BadRequest)?;
+        active.url_cc_rules = Set(serde_json::json!(rules));
     }
     if let Some(enabled) = payload.adaptive_enabled {
         active.adaptive_enabled = Set(enabled);
@@ -232,7 +246,26 @@ async fn update_challenge(
     }
     active.updated_at = Set(chrono::Utc::now());
 
-    let updated = active.update(&state.db).await?;
+    // An editor replaces the ordered rule list. Check the revision in
+    // the same UPDATE so a stale dialog cannot erase another editor's work.
+    let updated = if let Some(expected) = payload.url_cc_if_updated_at {
+        challenge_settings::Entity::update_many()
+            .set(active)
+            .filter(challenge_settings::Column::SiteId.eq(id))
+            .filter(challenge_settings::Column::UpdatedAt.eq(expected))
+            .exec_with_returning(&state.db)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                ApiError::Conflict(
+                    "URL CC configuration changed. Refresh before saving."
+                        .into(),
+                )
+            })?
+    } else {
+        active.update(&state.db).await?
+    };
     tracing::info!(site_id = %id, "challenge settings updated");
     touch_site(&state, id).await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
@@ -240,15 +273,50 @@ async fn update_challenge(
     Ok(Json(updated))
 }
 
-/// Seed only a cold edge. Limit each indexed slice before aggregating.
+/// Match only parameters owned by the saved policy. User-supplied method
+/// and path strings are always bind parameters. The original list index is
+/// the only label returned to the edge, including for overlapping prefixes.
+fn history_scope(
+    policy: &pingwaf_proto::UrlCcPolicy,
+    values: &mut Vec<sea_orm::Value>,
+) -> String {
+    let mut rules: Vec<_> = policy
+        .rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.enabled)
+        .collect();
+    rules.sort_by_key(|(_, r)| std::cmp::Reverse(r.precedence()));
+    let mut sql = String::from("CASE");
+    for (index, rule) in rules {
+        sql.push_str(" WHEN ");
+        if rule.method != "*" {
+            values.push(rule.method.clone().into());
+            sql.push_str(&format!("method=${} AND ", values.len()));
+        }
+        values.push(rule.path.clone().into());
+        let path = values.len();
+        if rule.match_type == "exact" {
+            sql.push_str(&format!("path=${path}"));
+        } else {
+            sql.push_str(&format!("(path=${path} OR starts_with(path, rtrim(${path},'/') || '/'))"));
+        }
+        // Higher-priority static rules shadow a parent adaptive prefix.
+        let group = if rule.min_rps > 0 { index as i32 } else { -2 };
+        sql.push_str(&format!(" THEN {group}"));
+    }
+    sql.push_str(" ELSE -2 END");
+    sql
+}
+
+/// Seed only cold edges. One capped query computes all enabled URL
+/// baselines along with the site, regardless of rule count.
 pub(crate) async fn historical_baseline(
     db: &sea_orm::DatabaseConnection,
     site: Uuid,
     agent: Uuid,
+    revision: i64,
 ) -> Result<pingwaf_proto::CcBaselineReply, sea_orm::DbErr> {
-    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-    // Two indexed slices: the same time yesterday and a recent window
-    // that ends ten minutes ago. Do not teach an attack in progress.
     static PERMITS: tokio::sync::Semaphore =
         tokio::sync::Semaphore::const_new(2);
     let Ok(_permit) = PERMITS.try_acquire() else {
@@ -257,59 +325,100 @@ pub(crate) async fn historical_baseline(
     let Some(cfg) = challenge_settings::Entity::find()
         .filter(challenge_settings::Column::SiteId.eq(site))
         .filter(challenge_settings::Column::Enabled.eq(true))
-        .filter(challenge_settings::Column::AdaptiveEnabled.eq(true))
         .one(db)
         .await?
     else {
         return Ok(Default::default());
     };
-    let sql = r#"
+    let policy = super::url_cc::policy(&cfg).filter(|p| {
+        revision != 0
+            && p.revision == revision
+            && p.rules.iter().any(|r| r.enabled && r.min_rps > 0)
+    });
+    if !cfg.adaptive_enabled && policy.is_none() {
+        return Ok(Default::default());
+    }
+    let mut values = vec![
+        site.into(),
+        agent.into(),
+        i64::from(cfg.adaptive_error_percent).into(),
+        cfg.adaptive_latency_ms.into(),
+    ];
+    let (paths, scope, groups) = if let Some(p) = &policy {
+        (",method,CASE WHEN octet_length(path)<=512 THEN split_part(path,'?',1) END AS path",
+            history_scope(p,&mut values),"GROUPING SETS ((minute,scope),(minute))")
+    } else {
+        ("", "-1::integer".to_owned(), "minute,scope")
+    };
+    let sql = format!(
+        r#"
         WITH samples AS MATERIALIZED (
           SELECT a.*, min(timestamp) OVER (PARTITION BY w.finish) AS oldest
           FROM (VALUES (date_trunc('minute',now()) - interval '10 minutes'),
                        (date_trunc('minute',now()) - interval '1 day')) w(finish)
           CROSS JOIN LATERAL (
-            SELECT agent_id, timestamp, upstream_status, upstream_latency_ms, status_code
-            FROM access_logs WHERE site_id=$1 AND timestamp < w.finish
-              AND timestamp >= w.finish - interval '15 minutes'
+            SELECT agent_id,timestamp,upstream_status,upstream_latency_ms,status_code {paths}
+            FROM access_logs WHERE site_id=$1 AND timestamp<w.finish
+              AND timestamp>=w.finish-interval '15 minutes'
             ORDER BY timestamp DESC LIMIT 50001
           ) a
+        ), classified AS (
+          SELECT date_trunc('minute',timestamp) AS minute,{scope} AS scope,
+                 upstream_status,upstream_latency_ms,status_code
+          FROM samples
+          WHERE agent_id=$2 AND timestamp>=date_trunc('minute',oldest)+interval '1 minute'
         ), healthy AS (
-          SELECT count(*)/60.0 AS rate, coalesce(avg(upstream_latency_ms),0) AS latency
-          FROM samples WHERE agent_id=$2 AND timestamp >= date_trunc('minute',oldest) + interval '1 minute'
-          GROUP BY date_trunc('minute',timestamp)
-          HAVING count(*) >= 5 AND
-            count(*) FILTER (WHERE coalesce(upstream_status,status_code) >= 500
-                                   OR status_code IN (403,429))*100 < count(*)*$3
-            AND coalesce(avg(upstream_latency_ms),0) < $4
+          SELECT coalesce(scope,-1) AS rule_id,count(*)/60.0 AS rate,
+                 coalesce(avg(upstream_latency_ms),0) AS latency
+          FROM classified
+          GROUP BY {groups}
+          HAVING count(*)>=5 AND
+            count(*) FILTER (WHERE coalesce(upstream_status,status_code)>=500
+                               OR status_code IN (403,429) OR upstream_status=429)*100 < count(*)*$3
+            AND count(*) FILTER (WHERE upstream_status IN (401,403,404,405))*100 < count(*)*60
+            AND count(*) FILTER (WHERE upstream_latency_ms >= $4)*100 < count(*)*20
+            AND coalesce(avg(upstream_latency_ms),0)<$4
         )
-        SELECT count(*) AS minutes,
-            coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY rate::float8),0) AS rps,
-            coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY latency::float8),0) AS latency
-        FROM healthy
-    "#;
-    let row = db
-        .query_one(Statement::from_sql_and_values(
+        SELECT rule_id,count(*) AS minutes,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY rate::float8) AS rps,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY latency::float8) AS latency
+        FROM healthy WHERE rule_id>=-1 GROUP BY rule_id
+    "#
+    );
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    let rows = db
+        .query_all(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             sql,
-            [
-                site.into(),
-                agent.into(),
-                i64::from(cfg.adaptive_error_percent).into(),
-                cfg.adaptive_latency_ms.into(),
-            ],
+            values,
         ))
         .await?;
-    let Some(row) = row else {
-        return Ok(Default::default());
+    let mut out = pingwaf_proto::CcBaselineReply {
+        url_policy_revision: policy.as_ref().map_or(0, |p| p.revision),
+        ..Default::default()
     };
-    Ok(pingwaf_proto::CcBaselineReply {
-        minutes: row.try_get::<i64>("", "minutes")? as u32,
-        rps: row.try_get("", "rps")?,
-        latency_ms: row.try_get("", "latency")?,
-    })
+    for row in rows {
+        let key: i32 = row.try_get("", "rule_id")?;
+        let minutes = row.try_get::<i64>("", "minutes")? as u32;
+        let rps = row.try_get("", "rps")?;
+        let latency_ms = row.try_get("", "latency")?;
+        if key == -1 {
+            if cfg.adaptive_enabled {
+                out.minutes = minutes;
+                out.rps = rps;
+                out.latency_ms = latency_ms;
+            }
+        } else {
+            out.urls.push(pingwaf_proto::UrlCcBaseline {
+                rule_index: key as u32,
+                minutes,
+                rps,
+                latency_ms,
+            });
+        }
+    }
+    Ok(out)
 }
-
 /// Smallest proof-of-work difficulty the API accepts. Below this the work is
 /// decorative; the historical default is 20.
 const MIN_DIFFICULTY: i32 = 4;
@@ -416,6 +525,7 @@ async fn find_or_create(
         site_id: Set(site_id),
         enabled: Set(false),
         under_attack_mode: Set(false),
+        url_cc_rules: Set(serde_json::json!([])),
         adaptive_enabled: Set(false),
         adaptive_min_rps: Set(30),
         adaptive_latency_ms: Set(800),
@@ -441,6 +551,39 @@ async fn find_or_create(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn baseline_scopes_are_bound_and_static_scopes_shadow_prefixes() {
+        let rules = vec![
+            pingwaf_proto::UrlCcRule {
+                path: "/orders".into(),
+                method: "*".into(),
+                match_type: "prefix".into(),
+                enabled: true,
+                min_rps: 10,
+                ..Default::default()
+            },
+            pingwaf_proto::UrlCcRule {
+                path: "/orders/detail".into(),
+                method: "GET".into(),
+                match_type: "exact".into(),
+                enabled: true,
+                ip_rpm: 30,
+                ..Default::default()
+            },
+        ];
+        let policy = pingwaf_proto::UrlCcPolicy {
+            rules,
+            ..Default::default()
+        };
+        let mut values = vec![];
+        let case = history_scope(&policy, &mut values);
+        assert_eq!(values.len(), 3);
+        assert!(!case.contains("/orders"));
+        assert!(case.starts_with("CASE WHEN method=$1 AND path=$2 THEN -2"));
+        assert!(case.contains("starts_with(path, rtrim($3"));
+        assert!(case.contains("THEN 0 ELSE -2"));
+    }
 
     #[test]
     fn exempt_paths_are_trimmed_and_blanks_dropped() {

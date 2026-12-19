@@ -1073,10 +1073,14 @@ impl ControlPlaneTrait for ControlPlaneService {
         if !self.visible_sites(&row).await?.iter().any(|s| s.id == id) {
             return Err(Status::permission_denied("site not assigned"));
         }
-        let baseline =
-            crate::api::challenge::historical_baseline(&self.db, id, row.id)
-                .await
-                .map_err(db_status)?;
+        let baseline = crate::api::challenge::historical_baseline(
+            &self.db,
+            id,
+            row.id,
+            request.url_policy_revision,
+        )
+        .await
+        .map_err(db_status)?;
         Ok(Response::new(baseline))
     }
 

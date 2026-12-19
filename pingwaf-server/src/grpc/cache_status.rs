@@ -55,6 +55,7 @@ pub struct SiteCacheStatus {
 struct Report {
     tls_client_hello: Option<String>,
     adaptive_cc: Option<pingwaf_proto::control_plane::AdaptiveCcStatus>,
+    url_cc: Vec<pingwaf_proto::UrlCcStatus>,
     domain: String,
     disk_bytes: u64,
     quota_bytes: u64,
@@ -109,6 +110,12 @@ impl CacheStatusRegistry {
                 Report {
                     domain: status.domain.clone(),
                     adaptive_cc: status.adaptive_cc,
+                    url_cc: status
+                        .url_cc
+                        .iter()
+                        .take(pingwaf_proto::MAX_URL_CC_RULES)
+                        .copied()
+                        .collect(),
                     tls_client_hello: (status.tls_client_hello.len() == 64
                         && status
                             .tls_client_hello
@@ -159,7 +166,79 @@ impl CacheStatusRegistry {
         reports.sort_by_key(|(id, _, _)| *id);
         reports.into_iter().map(|(id, reported_at, sample)| serde_json::json!({
             "agent_id": id, "reported_at": reported_at, "sample": sample,
+            "signals": pingwaf_proto::cc_signal::labels(sample.signal_flags),
+            "last_signals": pingwaf_proto::cc_signal::labels(sample.last_pressure_flags),
         })).collect()
+    }
+
+    // Reports carry only bounded counters. Never attach an old row's
+    // readings to a new rule that happens to have the same list position.
+    pub async fn url_cc(
+        &self,
+        site_id: Uuid,
+        policy: &pingwaf_proto::UrlCcPolicy,
+    ) -> Vec<serde_json::Value> {
+        let cutoff = Utc::now() - chrono::Duration::minutes(3);
+        let mut reports: Vec<_> = {
+            let inner = self.inner.read().await;
+            inner
+                .sites
+                .get(&site_id)
+                .into_iter()
+                .flatten()
+                .filter(|(_, r)| {
+                    r.reported_at >= cutoff && !r.url_cc.is_empty()
+                })
+                .map(|(id, r)| (*id, r.reported_at, r.url_cc.clone()))
+                .collect()
+        };
+        reports.sort_by_key(|(id, _, _)| *id);
+        // Names come from the current saved policy rather than the wire.
+        let keys: Vec<_> = policy
+            .rules
+            .iter()
+            .map(|rule| {
+                pingwaf_waf::url_cc_event_id(
+                    &rule.method,
+                    &rule.match_type,
+                    &rule.path,
+                )
+            })
+            .collect();
+        let mut result = Vec::new();
+        for (id, reported_at, rows) in reports {
+            let mut items = Vec::new();
+            for row in rows {
+                let i = row.rule_index as usize;
+                let Some(rule) = policy.rules.get(i) else {
+                    continue;
+                };
+                if row.revision != policy.revision || !rule.enabled {
+                    continue;
+                }
+                let Some(sample) = row.sample else { continue };
+                let mut value = serde_json::json!(row);
+                value["signals"] = serde_json::json!(
+                    pingwaf_proto::cc_signal::labels(sample.signal_flags)
+                );
+                value["last_signals"] =
+                    serde_json::json!(pingwaf_proto::cc_signal::labels(
+                        sample.last_pressure_flags
+                    ));
+                value["rule_id"] = serde_json::json!(keys[i]);
+                value["name"] = serde_json::json!(rule.name);
+                value["method"] = serde_json::json!(rule.method);
+                value["path"] = serde_json::json!(rule.path);
+                value["match_type"] = serde_json::json!(rule.match_type);
+                items.push(value);
+            }
+            if !items.is_empty() {
+                result.push(serde_json::json!({
+                    "agent_id":id,"reported_at":reported_at,"items":items
+                }));
+            }
+        }
+        result
     }
 
     /// Aggregated status of every site that has reported, ordered by domain.
@@ -267,8 +346,80 @@ mod tests {
             cache_quota_bytes: quota,
             certificate_id: String::new(),
             adaptive_cc: None,
+            url_cc: Vec::new(),
             tls_client_hello: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn url_status_follows_site_revision_and_rule_visibility() {
+        use pingwaf_proto::{
+            AdaptiveCcStatus, UrlCcPolicy, UrlCcRule, UrlCcStatus,
+        };
+        let cache = CacheStatusRegistry::new();
+        let site = Uuid::new_v4();
+        let agent = Uuid::new_v4();
+        let current = UrlCcStatus {
+            rule_index: 0,
+            revision: 3,
+            sample: Some(AdaptiveCcStatus {
+                level: 2,
+                signal_flags: pingwaf_proto::cc_signal::PATH_SCAN,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let policy = UrlCcPolicy {
+            revision: 3,
+            rules: vec![
+                UrlCcRule {
+                    enabled: true,
+                    name: "Search".into(),
+                    method: "GET".into(),
+                    match_type: "exact".into(),
+                    path: "/q".into(),
+                    ..Default::default()
+                },
+                UrlCcRule::default(),
+            ],
+            ..Default::default()
+        };
+        let mut message = status(site, "example.org", 0, 0);
+        message.url_cc = vec![
+            current,
+            UrlCcStatus {
+                rule_index: 1,
+                ..current
+            },
+            UrlCcStatus {
+                revision: 2,
+                ..current
+            },
+            UrlCcStatus {
+                rule_index: 99,
+                ..current
+            },
+        ];
+        cache.record_heartbeat(agent, &[message]).await;
+        assert!(cache.url_cc(Uuid::new_v4(), &policy).await.is_empty());
+        let result = cache.url_cc(site, &policy).await;
+        assert_eq!(result.len(), 1);
+        let items = result[0]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["name"], "Search");
+        assert_eq!(items[0]["signals"][0], "path_scan");
+        assert!(items[0]["rule_id"].as_str().unwrap().starts_with("url_cc:"));
+        cache
+            .inner
+            .write()
+            .await
+            .sites
+            .get_mut(&site)
+            .unwrap()
+            .get_mut(&agent)
+            .unwrap()
+            .reported_at = Utc::now() - chrono::Duration::minutes(4);
+        assert!(cache.url_cc(site, &policy).await.is_empty());
     }
 
     #[tokio::test]

@@ -62,6 +62,7 @@ pub mod tags;
 pub mod tls_settings;
 pub mod tunnels;
 pub mod upgrade;
+pub(crate) mod url_cc;
 pub mod users;
 pub(crate) mod validation;
 pub mod visitors;

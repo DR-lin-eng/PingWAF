@@ -386,12 +386,17 @@ async fn verify_traffic_defense_upgrade(db: &sea_orm::DatabaseConnection) {
         .iter()
         .find(|m| m.name().ends_with("000131_reference_groups"))
         .unwrap();
+    let urls = migrations
+        .iter()
+        .find(|m| m.name().ends_with("000132_url_cc"))
+        .unwrap();
     defense.up(&manager).await.unwrap();
     groups.up(&manager).await.unwrap();
+    urls.up(&manager).await.unwrap();
     let result=txn.query_one(Statement::from_string(DatabaseBackend::Postgres,r#"
         SELECT b.enabled AND b.js_detection AND NOT b.js_detection_active
           AND b.automation_exceptions='[]'::jsonb AND c.enabled AND NOT c.adaptive_enabled
-          AND c.adaptive_min_rps=30
+          AND c.adaptive_min_rps=30 AND c.url_cc_rules='[]'::jsonb
           AND (SELECT count(*) FROM ip_groups WHERE apply_access)=2
           AND NOT (SELECT apply_access FROM ip_groups WHERE action='allow' AND subscription_kind='builtin')
           AND pingwaf_log_ip('192.0.2.9') <<= pingwaf_log_ip('192.0.2.0/24')
@@ -399,6 +404,12 @@ async fn verify_traffic_defense_upgrade(db: &sea_orm::DatabaseConnection) {
         FROM bot_protection b CROSS JOIN challenge_settings c
     "#)).await.unwrap().unwrap();
     assert!(result.try_get::<bool>("", "compatible").unwrap());
+    urls.down(&manager).await.unwrap();
+    txn.execute_unprepared("SELECT enabled FROM challenge_settings")
+        .await
+        .unwrap();
+    urls.up(&manager).await.unwrap();
+    urls.down(&manager).await.unwrap();
     groups.down(&manager).await.unwrap();
     defense.down(&manager).await.unwrap();
     let original = txn

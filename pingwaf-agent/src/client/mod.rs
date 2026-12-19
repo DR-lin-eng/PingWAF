@@ -687,20 +687,29 @@ impl ControlPlaneClient {
             let cold: Vec<_> = sites
                 .sites
                 .iter()
-                .filter(|(_, s)| {
-                    s.challenge_config
+                .filter_map(|(id, site)| {
+                    let cfg =
+                        site.challenge_config.as_ref().filter(|c| c.enabled)?;
+                    let meter = cfg
+                        .adaptive_cc
+                        .map(|_| self.rule_cache.adaptive_meter(id))
+                        .filter(|m| m.claim_bootstrap());
+                    let urls = cfg
+                        .url_cc
                         .as_ref()
-                        .is_some_and(|c| c.enabled && c.adaptive_cc.is_some())
-                })
-                .filter_map(|(id, _)| {
-                    let meter = self.rule_cache.adaptive_meter(id);
-                    meter.claim_bootstrap().then(|| (id.to_string(), meter))
+                        .map(|p| self.rule_cache.url_policies(id, p))
+                        .filter(|p| p.claim_bootstrap());
+                    (meter.is_some() || urls.is_some())
+                        .then(|| (id.to_string(), meter, urls))
                 })
                 .take(4)
                 .collect();
             drop(sites);
-            for (site_id, meter) in cold {
+            for (site_id, meter, urls) in cold {
                 let request = proto::CcBaselineRequest {
+                    url_policy_revision: urls
+                        .as_ref()
+                        .map_or(0, |p| p.revision()),
                     agent_token: token.to_owned(),
                     site_id,
                 };
@@ -710,7 +719,13 @@ impl ControlPlaneClient {
                 )
                 .await
                 {
-                    meter.seed(reply.into_inner());
+                    let data = reply.into_inner();
+                    if let Some(meter) = meter {
+                        meter.seed(&data);
+                    }
+                    if let Some(urls) = urls {
+                        urls.seed(&data);
+                    }
                 }
             }
             for kind in crate::cache::assets::KINDS {

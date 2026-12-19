@@ -319,6 +319,7 @@ async fn merge_row<C: ConnectionTrait>(
     // their pre-feature behavior, even over a live site with active exceptions.
     let added: &[&str] = match spec.name {
         "challenge_settings" => &[
+            "url_cc_rules",
             "adaptive_enabled",
             "adaptive_min_rps",
             "adaptive_latency_ms",
@@ -607,6 +608,13 @@ fn sanitise_restored_row(table: &str, row: &mut Value) -> RowSanitisation {
             RowSanitisation::Rewritten(
                 "built-in IP ranges restored for reference only",
             )
+        },
+        "challenge_settings"
+            if row.get("url_cc_rules").is_some_and(|v| {
+                crate::api::url_cc::parse_rules(v).is_err()
+            }) =>
+        {
+            RowSanitisation::Skip("invalid URL CC rules".into())
         },
         "rule_subscriptions" => {
             // A redacted version snapshot recovers its URL in merge_row.
@@ -1088,12 +1096,14 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
                     // deletes the site's whole rule set, so silently skipping
                     // it would erase a real security rule. Fail the whole
                     // restore instead of reporting success with less cover.
-                    if spec.name == "rule_subscriptions"
-                        || spec.name == "rules"
-                            && matches!(
-                                json_key(&row, "action").as_deref(),
-                                Some("block" | "challenge" | "js_challenge")
-                            )
+                    if matches!(
+                        spec.name,
+                        "rule_subscriptions" | "challenge_settings"
+                    ) || spec.name == "rules"
+                        && matches!(
+                            json_key(&row, "action").as_deref(),
+                            Some("block" | "challenge" | "js_challenge")
+                        )
                     {
                         return Err(DbErr::Custom(format!(
                             "{} row {row_id} is an enforcing rule that cannot be restored ({reason}); restore aborted",

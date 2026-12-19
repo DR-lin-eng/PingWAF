@@ -296,6 +296,7 @@ message SiteStatus {
   AdaptiveCcStatus adaptive_cc = 14;
   // Latest observed direct TLS cipher digest, only when explicitly enabled.
   string tls_client_hello = 15;
+  repeated UrlCcStatus url_cc = 16;
 }
 
 // Last completed sampling window at this edge. Counters contain no addresses.
@@ -314,12 +315,57 @@ message AdaptiveCcStatus {
   uint32 hot_route_percent = 12;
   uint32 origin_samples = 13;
   bool seeded_from_logs = 14;
+  uint32 signal_flags = 15;
+  uint32 slow_percent = 16;
+  uint32 missing_percent = 17;
+  uint32 auth_error_percent = 18;
+  uint32 upstream_throttle_percent = 19;
+  uint32 source_buckets = 20; // occupied sketch buckets, a lower bound
+  uint32 query_buckets = 21;
+  uint32 path_buckets = 22;
+  uint64 observed = 23;
+  int64 last_pressure_at = 24; // last corroborated window, Unix seconds
+  uint32 last_pressure_flags = 25;
+  uint32 last_pressure_level = 26;
 }
 
 message AdaptiveCcConfig {
   uint32 min_rps = 1;
   uint32 latency_ms = 2;
   uint32 error_percent = 3;
+}
+
+// Path rules operate independently of the site-wide adaptive switch.
+message UrlCcRule {
+  string name = 1;
+  bool enabled = 2;
+  string method = 3;       // uppercase or *
+  string path = 4;         // canonical path, never the query
+  string match_type = 5;   // exact or prefix (segment boundary)
+  string mode = 6;         // monitor, throttle, challenge
+  uint32 ip_rpm = 7;
+  uint32 max_rps = 8;
+  uint32 max_inflight = 9;
+  uint32 min_rps = 10;     // start adaptive evaluation, zero disables it
+}
+
+message UrlCcPolicy {
+  int64 revision = 1;
+  repeated UrlCcRule rules = 2;
+  uint32 latency_ms = 3;
+  uint32 error_percent = 4;
+}
+
+// Index refers to this exact policy revision. No request URLs or addresses.
+message UrlCcStatus {
+  int64 revision = 1;
+  uint32 rule_index = 2;
+  AdaptiveCcStatus sample = 3;
+  uint64 ip_hits = 4;
+  uint64 rate_hits = 5;
+  uint64 inflight_hits = 6;
+  uint64 adaptive_hits = 7;
+  int64 last_hit_at = 8; // Unix seconds, also covers fixed-limit matches
 }
 
 message AutomationException {
@@ -436,12 +482,21 @@ message FlushLogsCommand {
 message CcBaselineRequest {
   string agent_token = 1;
   string site_id = 2;
+  int64 url_policy_revision = 3; // 0 for site-only or legacy agents
 }
 
 message CcBaselineReply {
   double rps = 1;
   double latency_ms = 2;
   uint32 minutes = 3;
+  repeated UrlCcBaseline urls = 4;
+  int64 url_policy_revision = 5;
+}
+message UrlCcBaseline {
+  uint32 rule_index = 1;
+  double rps = 2;
+  double latency_ms = 3;
+  uint32 minutes = 4;
 }
 
 message AssetRequest {
@@ -1093,6 +1148,7 @@ message ChallengeConfig {
   uint32 verify_limit_per_minute = 16;
   // Absence preserves the fixed CC policy on existing deployments.
   AdaptiveCcConfig adaptive_cc = 17;
+  UrlCcPolicy url_cc = 18;
 }
 
 enum ChallengeLevel {

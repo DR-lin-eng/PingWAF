@@ -1372,6 +1372,7 @@ fn challenge_to_proto(
         Some(c) => ChallengeConfig {
             enabled: c.enabled,
             under_attack_mode: c.under_attack_mode,
+            url_cc: crate::api::url_cc::policy(c),
             adaptive_cc: c.adaptive_enabled.then_some(
                 pingwaf_proto::control_plane::AdaptiveCcConfig {
                     min_rps: c.adaptive_min_rps.clamp(1, 10_000_000) as u32,
@@ -1395,6 +1396,7 @@ fn challenge_to_proto(
             enabled: false,
             under_attack_mode: false,
             adaptive_cc: None,
+            url_cc: None,
             default_level: 0,
             clearance_duration_seconds: 0,
             exempt_paths: Vec::new(),
