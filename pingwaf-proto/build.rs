@@ -79,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "WafRuleException",
             "#[derive(serde::Serialize, serde::Deserialize)]",
         )
-        .type_attribute("AdaptiveCcConfig", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .type_attribute("AdaptiveCcConfig", "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default)]")
         .type_attribute("AdaptiveCcStatus", "#[derive(serde::Serialize, serde::Deserialize)]")
         .type_attribute("UrlCcRule", "#[derive(serde::Serialize, serde::Deserialize)] #[serde(deny_unknown_fields)]")
         .type_attribute("UrlCcPolicy", "#[derive(serde::Serialize, serde::Deserialize)]")

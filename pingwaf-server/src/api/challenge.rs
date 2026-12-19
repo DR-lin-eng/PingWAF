@@ -52,6 +52,7 @@ pub struct UpdateChallengeRequest {
     pub url_cc_rules: Option<Vec<pingwaf_proto::UrlCcRule>>,
     pub url_cc_if_updated_at: Option<chrono::DateTime<chrono::Utc>>,
     pub adaptive_enabled: Option<bool>,
+    pub adaptive_enforce_extra_signals: Option<bool>,
     pub adaptive_min_rps: Option<i32>,
     pub adaptive_latency_ms: Option<i32>,
     pub adaptive_error_percent: Option<i32>,
@@ -154,6 +155,9 @@ async fn update_challenge(
     if let Some(rules) = payload.url_cc_rules {
         super::url_cc::validate(&rules).map_err(ApiError::BadRequest)?;
         active.url_cc_rules = Set(serde_json::json!(rules));
+    }
+    if let Some(enabled) = payload.adaptive_enforce_extra_signals {
+        active.adaptive_enforce_extra_signals = Set(enabled);
     }
     if let Some(enabled) = payload.adaptive_enabled {
         active.adaptive_enabled = Set(enabled);
@@ -527,6 +531,7 @@ async fn find_or_create(
         under_attack_mode: Set(false),
         url_cc_rules: Set(serde_json::json!([])),
         adaptive_enabled: Set(false),
+        adaptive_enforce_extra_signals: Set(false),
         adaptive_min_rps: Set(30),
         adaptive_latency_ms: Set(800),
         adaptive_error_percent: Set(15),

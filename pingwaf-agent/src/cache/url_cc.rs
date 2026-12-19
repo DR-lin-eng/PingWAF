@@ -139,6 +139,8 @@ impl Route {
                 &rule.path,
             ),
             health: AdaptiveCcConfig {
+                // URL rules have their own explicit observation mode.
+                enforce_extra_signals: true,
                 min_rps: if rule.min_rps == 0 {
                     u32::MAX
                 } else {

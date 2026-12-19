@@ -327,12 +327,14 @@ message AdaptiveCcStatus {
   int64 last_pressure_at = 24; // last corroborated window, Unix seconds
   uint32 last_pressure_flags = 25;
   uint32 last_pressure_level = 26;
+  bool extra_signals_observe = 27;
 }
 
 message AdaptiveCcConfig {
   uint32 min_rps = 1;
   uint32 latency_ms = 2;
   uint32 error_percent = 3;
+  bool enforce_extra_signals = 4; // off for existing policies
 }
 
 // Path rules operate independently of the site-wide adaptive switch.

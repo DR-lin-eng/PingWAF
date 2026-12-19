@@ -3816,6 +3816,9 @@
     }
   },
   "adaptive": {
+    "extra": "Use additional signals for site enforcement",
+    "extraHint": "Observe only by default. Enable to consider path scanning, auth rejections, distributed query churn, slow responses and upstream 429s for site escalation. Existing adaptation and individual URL actions remain independent.",
+    "extraWatch": "Extra signals monitored",
     "observed": "Observed matches",
     "title": "Adaptive CC protection",
     "description": "Each edge learns healthy traffic for this site. Sustained anomalies trigger browser checks and short 429 responses for repeated requests. Protection eases gradually after recovery.",

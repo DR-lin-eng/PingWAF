@@ -47,6 +47,7 @@ export function DefenseCc({ siteId, paused }: { siteId: string; paused: boolean 
                 <Badge size="sm" dot tone={sample.level > 1 ? 'danger' : sample.level ? 'warning' : 'neutral'}>
                   {t(sample.level ? 'adaptive.level' + sample.level : 'urlCc.quiet')}
                 </Badge>
+                {sample.extra_signals_observe && <Badge size="sm">{t('adaptive.extraWatch')}</Badge>}
                 {sample.observe && <Badge tone="info" size="sm">{t('adaptive.observe')}</Badge>}
                 <span className="break-all text-sm font-semibold text-fg-strong">{item.label || t('adaptive.title')}</span>
                 {item.path && <code className="break-all">{item.path}</code>}

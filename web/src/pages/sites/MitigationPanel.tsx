@@ -303,6 +303,7 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
       challengeApi.update(siteId, {
         enabled: payload.enabled,
         adaptive_enabled: payload.adaptive_enabled,
+        adaptive_enforce_extra_signals: payload.adaptive_enforce_extra_signals,
         adaptive_min_rps: payload.adaptive_min_rps,
         adaptive_latency_ms: payload.adaptive_latency_ms,
         adaptive_error_percent: payload.adaptive_error_percent,

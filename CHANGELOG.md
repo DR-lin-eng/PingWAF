@@ -13,7 +13,7 @@ verbatim for reference and attribution, and is not maintained here.
 ### Added
 
 - URL-level CC rules support independent per-edge limits, historical baselines, scoped monitoring, browser challenges and 429 responses. The console links recent hot paths to rules and each rule to its own security events. Migration 132 starts with no rules.
-- Correlate path diversity, query churn, upstream authentication errors, missing paths, slow responses and upstream 429s. Keep the last incident's evidence after recovery.
+- Correlate path diversity, query churn, upstream authentication errors, missing paths, slow responses and upstream 429s. Keep the last incident's evidence after recovery. New site signals are observation-only until explicitly enabled.
 - Opt-in adaptive CC, per-edge health baselines and protection levels, independent browser checks, TLS samples and scoped reporting-node exceptions.
 - Per-site JSON and inbound OWASP CRS subscriptions, and administrator-managed GeoLite2 ASN / country updates with verified edge synchronization.
 - A traffic comparison view, five-second QPS and egress charts, and a full-screen protection wall with geographic event sources.

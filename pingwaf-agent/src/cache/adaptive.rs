@@ -4,7 +4,7 @@
 use super::proto::{AdaptiveCcConfig, AdaptiveCcStatus};
 use pingwaf_proto::cc_signal as signal;
 pub use pingwaf_proto::cc_signal::labels;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -135,7 +135,10 @@ impl History {
         let tail = s.slow >= 5 && slow_percent >= 20;
         let limited = s.upstream_limit >= 5
             && upstream_throttle_percent >= cfg.error_percent;
-        let impact = slow || tail || failed || queued || limited;
+        let original_impact = slow || failed || queued;
+        let extra_impact = tail || limited;
+        let impact =
+            original_impact || (cfg.enforce_extra_signals && extra_impact);
         let diverse = |slots: u32| {
             slots >= 12 && u64::from(slots) * 2 >= s.requests.min(256)
         };
@@ -148,16 +151,21 @@ impl History {
         // A busy search page or a popular link can have high fan-out and
         // changing queries. Those signals never enforce on their own.
         let substantial = surge && (warm || rps >= 2.0 * floor);
-        let stress = rps >= floor
+        let original = rps >= floor
             && ((surge && pattern)
-                || (impact && (pattern || substantial || (churn && spread)))
+                || (original_impact && (pattern || substantial)));
+        let additional = rps >= floor
+            && (((original_impact || extra_impact)
+                && (pattern || substantial || (churn && spread)))
                 || ((scan || rejects) && (pattern || (substantial && spread))));
+        // New signals cannot increase enforcement on existing policies.
+        let stress = original || (cfg.enforce_extra_signals && additional);
         let mut flags = 0;
         for (matched, bit) in [
             (warm && surge, signal::SURGE),
             (pattern, signal::REPEATS),
             (
-                spread && (surge || impact || scan || rejects),
+                spread && (surge || impact || extra_impact || scan || rejects),
                 signal::DISTRIBUTED,
             ),
             (churn, signal::QUERY_CHURN),
@@ -174,6 +182,12 @@ impl History {
             }
         }
         let mut level = self.last.level;
+        if !cfg.enforce_extra_signals && !self.last.extra_signals_observe {
+            self.pressure = 0;
+            self.relieved = 0;
+            self.quiet = 0;
+            level = 0;
+        }
         if seconds >= WINDOW * 6 {
             // After a long idle period no request should inherit an old ban.
             self.pressure = 0;
@@ -216,6 +230,7 @@ impl History {
             && !stress
             && !impact
             && !pattern
+            && !extra_impact
             && !scan
             && !rejects
             && s.limited == 0
@@ -235,9 +250,10 @@ impl History {
             }
             normal.windows = normal.windows.saturating_add(1);
         }
-        let pressure = stress && seconds < WINDOW * 6;
+        let pressure = (stress || additional) && seconds < WINDOW * 6;
         self.last = AdaptiveCcStatus {
             level,
+            extra_signals_observe: !cfg.enforce_extra_signals,
             last_pressure_at: if pressure {
                 chrono::Utc::now().timestamp()
             } else {
@@ -251,8 +267,8 @@ impl History {
                 _ => self.last.last_pressure_flags,
             },
             last_pressure_level: match (pressure, self.last.level) {
-                (true, 0) => level,
-                (true, _) => level.max(self.last.last_pressure_level),
+                (true, 0) => level.max(1),
+                (true, _) => level.max(self.last.last_pressure_level).max(1),
                 _ => self.last.last_pressure_level,
             },
             requests_per_second: rps,
@@ -286,6 +302,7 @@ pub struct Meter {
     rotated: AtomicU64,
     last_bootstrap: AtomicU64,
     level: AtomicU32,
+    extra_enabled: AtomicBool,
     active: AtomicU32,
     mitigated: AtomicU64,
     observed: AtomicU64,
@@ -307,6 +324,7 @@ impl Meter {
             rotated: AtomicU64::default(),
             last_bootstrap: AtomicU64::new(0),
             level: AtomicU32::default(),
+            extra_enabled: AtomicBool::default(),
             active: AtomicU32::default(),
             mitigated: AtomicU64::default(),
             observed: AtomicU64::default(),
@@ -435,6 +453,7 @@ impl Meter {
         }
         self.flags.store(history.last.signal_flags, Relaxed);
         self.level.store(history.last.level, Relaxed);
+        self.extra_enabled.store(cfg.enforce_extra_signals, Relaxed);
     }
 
     pub fn record(&self, cfg: AdaptiveCcConfig, evidence: Evidence) -> u32 {
@@ -463,7 +482,12 @@ impl Meter {
         } else {
             slot.1 -= 1;
         }
-        self.level.load(Relaxed)
+        // A downgrade takes effect before the next window rotation.
+        if !cfg.enforce_extra_signals && self.extra_enabled.load(Relaxed) {
+            0
+        } else {
+            self.level.load(Relaxed)
+        }
     }
 
     /// Only an overloaded edge may shed a share of first-time, idempotent
@@ -539,6 +563,7 @@ impl Meter {
         let mut status =
             self.history.lock().unwrap_or_else(|e| e.into_inner()).last;
         status.observe = observe;
+        status.extra_signals_observe = !cfg.enforce_extra_signals;
         status.mitigated = self.mitigated.load(Relaxed);
         status.observed = self.observed.load(Relaxed);
         status
@@ -609,6 +634,7 @@ mod tests {
     fn config() -> AdaptiveCcConfig {
         AdaptiveCcConfig {
             min_rps: 20,
+            enforce_extra_signals: true,
             latency_ms: 800,
             error_percent: 15,
         }
@@ -816,6 +842,42 @@ mod tests {
         meter.seed(&data);
         assert_eq!(meter.baseline().rps, 42.0);
         assert!(meter.snapshot(config(), true).seeded_from_logs);
+    }
+
+    #[test]
+    fn legacy_site_observes_new_signals_until_explicitly_enabled() {
+        let cfg: AdaptiveCcConfig = serde_json::from_str(
+            r#"{"min_rps":20,"latency_ms":800,"error_percent":15}"#,
+        )
+        .unwrap();
+        assert!(!cfg.enforce_extra_signals);
+        let mut history = History::default();
+        let overloaded = || Sample {
+            sources: 180,
+            upstream_limit: 100,
+            hot: 300,
+            ..sample(300, 0, 0)
+        };
+        for _ in 0..4 {
+            history.update(cfg, overloaded(), WINDOW);
+        }
+        assert_eq!(history.last.level, 0);
+        assert!(history.last.extra_signals_observe);
+        assert_ne!(
+            history.last.last_pressure_flags & signal::UPSTREAM_LIMIT,
+            0
+        );
+        assert_eq!(history.last.last_pressure_level, 1);
+        for _ in 0..3 {
+            history.update(config(), overloaded(), WINDOW);
+        }
+        assert_eq!(history.last.level, 3);
+        history.update(cfg, overloaded(), WINDOW);
+        assert_eq!(history.last.level, 0);
+        for _ in 0..3 {
+            history.update(cfg, sample(300, 100, 0), WINDOW);
+        }
+        assert_eq!(history.last.level, 3, "existing 5xx policy still acts");
     }
 
     #[test]

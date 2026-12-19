@@ -2045,6 +2045,11 @@ and the site filter in Protection monitoring. The list samples at most
 20,000 access rows and indicates truncation. A traffic spike is a reason
 to investigate, not an automatic recommendation to block a path.
 
+Additional signals are monitor-only by default, even on sites already
+using adaptive CC. Enable **Use additional signals for site enforcement**
+to let the new signals contribute to escalation. Existing defenses stay
+active and each URL rule keeps its own mode.
+
 Use exact paths or segment prefixes, optionally restricted to one method.
 A prefix of `/api` shares a budget across `/api` and `/api/items` and excludes
 `/apix`. Only one URL rule applies. Longest path wins, followed by exact

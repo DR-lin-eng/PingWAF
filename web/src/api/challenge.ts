@@ -33,6 +33,7 @@ export function defaultChallengeConfig(): ChallengeConfig {
     under_attack_mode: false,
     url_cc_rules: [],
     adaptive_enabled: false,
+    adaptive_enforce_extra_signals: false,
     adaptive_min_rps: 30,
     adaptive_latency_ms: 800,
     adaptive_error_percent: 15,

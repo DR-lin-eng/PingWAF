@@ -396,7 +396,7 @@ async fn verify_traffic_defense_upgrade(db: &sea_orm::DatabaseConnection) {
     let result=txn.query_one(Statement::from_string(DatabaseBackend::Postgres,r#"
         SELECT b.enabled AND b.js_detection AND NOT b.js_detection_active
           AND b.automation_exceptions='[]'::jsonb AND c.enabled AND NOT c.adaptive_enabled
-          AND c.adaptive_min_rps=30 AND c.url_cc_rules='[]'::jsonb
+          AND c.adaptive_min_rps=30 AND c.url_cc_rules='[]'::jsonb AND NOT c.adaptive_enforce_extra_signals
           AND (SELECT count(*) FROM ip_groups WHERE apply_access)=2
           AND NOT (SELECT apply_access FROM ip_groups WHERE action='allow' AND subscription_kind='builtin')
           AND pingwaf_log_ip('192.0.2.9') <<= pingwaf_log_ip('192.0.2.0/24')

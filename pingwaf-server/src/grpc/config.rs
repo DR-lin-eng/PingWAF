@@ -1375,6 +1375,7 @@ fn challenge_to_proto(
             url_cc: crate::api::url_cc::policy(c),
             adaptive_cc: c.adaptive_enabled.then_some(
                 pingwaf_proto::control_plane::AdaptiveCcConfig {
+                    enforce_extra_signals: c.adaptive_enforce_extra_signals,
                     min_rps: c.adaptive_min_rps.clamp(1, 10_000_000) as u32,
                     latency_ms: c.adaptive_latency_ms.clamp(20, 60_000) as u32,
                     error_percent: c.adaptive_error_percent.clamp(1, 100)

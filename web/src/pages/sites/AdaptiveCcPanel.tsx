@@ -35,6 +35,9 @@ export function AdaptiveCcPanel({ siteId, config, patch, canWrite, urlAdaptive }
         <Switch label={t('adaptive.enable')} description={t('adaptive.hint')}
           checked={config.adaptive_enabled} disabled={!canWrite || !config.enabled}
           onCheckedChange={(adaptive_enabled) => patch({ adaptive_enabled })} />
+        <Switch label={t('adaptive.extra')} description={t('adaptive.extraHint')}
+          checked={config.adaptive_enforce_extra_signals} disabled={!canWrite || !enabled}
+          onCheckedChange={(adaptive_enforce_extra_signals) => patch({ adaptive_enforce_extra_signals })} />
         <div className="grid gap-4 sm:grid-cols-3">
           {adaptiveFields.map(([key, min, max]) => (
             <Input key={key} type="number" min={min} max={max}
@@ -54,6 +57,7 @@ export function AdaptiveCcPanel({ siteId, config, patch, canWrite, urlAdaptive }
               <Badge dot tone={sample.level >= 2 ? 'danger' : sample.level ? 'warning' : 'success'}>
                 {t('adaptive.level' + sample.level)}
               </Badge>
+              {sample.extra_signals_observe && <Badge tone="neutral">{t('adaptive.extraWatch')}</Badge>}
               {sample.seeded_from_logs && <Badge tone="info">{t('adaptive.seeded')}</Badge>}
               {sample.observe && <Badge tone="info">{t('adaptive.observe')}</Badge>}
               <span title={agent_id} className="pw-mono text-xs">{agent_id.slice(0, 8)}</span>

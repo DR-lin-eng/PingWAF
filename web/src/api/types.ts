@@ -2536,6 +2536,7 @@ export interface AdaptiveReport {
     mitigated: number
     healthy_windows: number
     observed?: number
+    extra_signals_observe?: boolean
     last_pressure_at?: number
     last_pressure_level?: number
     slow_percent?: number
@@ -2554,6 +2555,7 @@ export interface ChallengeConfig {
   url_cc_rules: UrlCcRule[]
   updated_at?: string
   adaptive_enabled: boolean
+  adaptive_enforce_extra_signals: boolean
   adaptive_min_rps: number
   adaptive_latency_ms: number
   adaptive_error_percent: number

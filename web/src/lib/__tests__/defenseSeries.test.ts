@@ -39,6 +39,8 @@ describe('opt-in protections', () => {
   it('requires explicit activation and validates the edge limits', () => {
     const config = defaultChallengeConfig()
     expect(config.adaptive_enabled).toBe(false)
+    expect(config.adaptive_enforce_extra_signals).toBe(false)
+    expect(config.url_cc_rules).toEqual([])
     expect(validAdaptive(config)).toBe(true)
     expect(validAdaptive({ ...config, adaptive_error_percent: 101 })).toBe(false)
     expect(validAdaptive({ ...config, adaptive_latency_ms: 0 })).toBe(false)

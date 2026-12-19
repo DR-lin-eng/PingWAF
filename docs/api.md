@@ -5113,6 +5113,7 @@ saved one.
   "enabled": false,
   "under_attack_mode": false,
   "adaptive_enabled": false,
+  "adaptive_enforce_extra_signals": false,
   "adaptive_min_rps": 30,
   "adaptive_latency_ms": 800,
   "adaptive_error_percent": 15,
@@ -5167,6 +5168,7 @@ plain-text rejection into the unified JSON error envelope with the
 | `url_cc_rules` | Replaces this site's entire list of up to 32 rules. Omit to keep it, send `[]` to remove all |
 | `url_cc_if_updated_at` | Optional timestamp from the GET response. An outdated write returns 409 |
 | `adaptive_enabled` | Default false, requires the challenge gate |
+| `adaptive_enforce_extra_signals` | Default false. New signals are telemetry-only for site adaptation until explicitly enabled. URL rules use their own mode |
 | `adaptive_min_rps` | Per-edge request floor, 1–10000000, default 30 |
 | `adaptive_latency_ms` | Origin latency threshold, 20–60000, default 800 |
 | `adaptive_error_percent` | Origin 5xx threshold, 1–100, default 15 |

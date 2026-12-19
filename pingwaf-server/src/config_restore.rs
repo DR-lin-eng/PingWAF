@@ -320,6 +320,7 @@ async fn merge_row<C: ConnectionTrait>(
     let added: &[&str] = match spec.name {
         "challenge_settings" => &[
             "url_cc_rules",
+            "adaptive_enforce_extra_signals",
             "adaptive_enabled",
             "adaptive_min_rps",
             "adaptive_latency_ms",
