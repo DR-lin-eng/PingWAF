@@ -2470,7 +2470,56 @@ export const CHALLENGE_LEVELS: ChallengeLevel[] = [
   'interactive',
 ]
 
+export interface UrlCcRule {
+  name: string
+  enabled: boolean
+  method: string
+  path: string
+  match_type: 'exact' | 'prefix'
+  mode: 'monitor' | 'throttle' | 'challenge'
+  ip_rpm: number
+  max_rps: number
+  max_inflight: number
+  min_rps: number
+}
+
+export interface UrlCcReport {
+  agent_id: string
+  reported_at: string
+  items: Array<{
+    rule_index: number
+    revision: number
+    rule_id: string
+    name: string
+    path: string
+    method: string
+    match_type: string
+    last_hit_at: number
+    sample: AdaptiveReport['sample']
+    signals: string[]
+    last_signals?: string[]
+    ip_hits: number
+    rate_hits: number
+    inflight_hits: number
+    adaptive_hits: number
+  }>
+}
+
+export interface HotPath {
+  method: string
+  path: string
+  hits: number
+  ips: number
+  peak_rps: number
+  latency_ms: number | null
+  filtered: number
+  errors: number
+  rejected: number
+}
+
 export interface AdaptiveReport {
+  signals?: string[]
+  last_signals?: string[]
   agent_id: string
   reported_at: string
   sample: {
@@ -2486,12 +2535,24 @@ export interface AdaptiveReport {
     active_requests: number
     mitigated: number
     healthy_windows: number
+    observed?: number
+    last_pressure_at?: number
+    last_pressure_level?: number
+    slow_percent?: number
+    missing_percent?: number
+    auth_error_percent?: number
+    upstream_throttle_percent?: number
+    source_buckets?: number
+    query_buckets?: number
+    path_buckets?: number
     suspicious_percent: number
     observe: boolean
   }
 }
 
 export interface ChallengeConfig {
+  url_cc_rules: UrlCcRule[]
+  updated_at?: string
   adaptive_enabled: boolean
   adaptive_min_rps: number
   adaptive_latency_ms: number
@@ -2520,7 +2581,7 @@ export interface ChallengeConfig {
 }
 
 /** Patch semantics: omitted fields keep their current value (mirrors the server). */
-export type UpdateChallengeRequest = Partial<ChallengeConfig>
+export type UpdateChallengeRequest = Partial<Omit<ChallengeConfig, 'updated_at'>> & { url_cc_if_updated_at?: string }
 
 /* ── IP access rules ──────────────────────────────────────────────── */
 

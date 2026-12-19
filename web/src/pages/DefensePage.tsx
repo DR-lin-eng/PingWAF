@@ -22,6 +22,7 @@ import { countryName } from '@/lib/countryNames'
 import { buildLogsDrillDownUrl } from '@/lib/logDrillDown'
 import { defenseWindow, delta, expandSeries, totalTraffic, weekSeries, type Period } from '@/lib/defenseSeries'
 import { formatDateTime, formatNumber, formatSize, toLocalInputValue } from '@/lib/format'
+import { DefenseCc } from './sites/DefenseCc'
 import './defense.css'
 
 const emptySources: DefenseSource[] = []
@@ -237,6 +238,7 @@ export function DefensePage() {
                 )
               })}
             </div>
+            {siteId && <DefenseCc siteId={siteId} paused={paused} />}
             <Card>
               <CardHeader title={<span className="flex items-center gap-2"><Funnel />{t('wall.filterTrend')}</span>}
                 description={t('wall.filteredDetail', { count: total.challenged, seconds: history.data.step })} />

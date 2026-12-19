@@ -340,19 +340,19 @@ export function TopAsnsTable({
         header: t('pages.traffic.asnName'),
         accessor: (r) => (isUnknownAsnName(r.name) ? '' : r.name),
         sortable: true,
-        cell: (r) => (
-          <span className="text-[13px] font-medium text-fg-strong">
-            {isUnknownAsnName(r.name)
-              ? t('pages.traffic.asnUnknown', { asn: r.asn })
-              : r.name}
-          </span>
-        ),
+        cell: (r) => {
+          const label = isUnknownAsnName(r.name) ? t('pages.traffic.unknownNetwork') : r.name
+          return (
+            <span className="block truncate text-[13px] font-medium text-fg-strong" title={label}>
+              {label}
+            </span>
+          )
+        },
       },
       {
         key: 'asn',
         header: t('pages.traffic.asnNumber'),
         accessor: (r) => r.asn,
-        width: '1%',
         nowrap: true,
         sortable: true,
         cell: (r) => (
@@ -364,7 +364,6 @@ export function TopAsnsTable({
         header: t('pages.traffic.requests'),
         accessor: (r) => r.requests,
         align: 'right',
-        width: '1%',
         nowrap: true,
         sortable: true,
         cell: (r) => (
@@ -376,11 +375,13 @@ export function TopAsnsTable({
         header: t('pages.traffic.share'),
         accessor: (r) => r.share,
         align: 'right',
-        width: '1%',
         nowrap: true,
         sortable: true,
         cell: (r) => (
-          <span className="tabular-nums text-[13px] text-fg-subtle">
+          <span className="flex items-center justify-end gap-2 tabular-nums text-[13px] text-fg-subtle">
+            <span aria-hidden className="asn-bar h-1.5 flex-1 overflow-hidden rounded-full bg-recessed">
+              <span className="block h-full rounded-full bg-brand" style={{ width: `${Math.min(100, r.share * 100)}%` }} />
+            </span>
             {formatPercent(r.share)}
           </span>
         ),

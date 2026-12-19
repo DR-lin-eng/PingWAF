@@ -33,8 +33,12 @@ describe('traffic visualization contract', () => {
     expect(src).toContain('CountryTrafficList')
     expect(src).toContain('countryTrafficRows')
     expect(src).not.toContain('WorldMapChart')
-    // The globe column is capped so the ranking keeps the wider column.
-    expect(src).toContain('lg:grid-cols-[minmax(0,360px)_minmax(0,1fr)]')
+    const styles = read('src/pages/sites/traffic-origins.css')
+    expect(src).toContain('traffic-geo-grid')
+    expect(styles).toContain('@container origins')
+    expect(styles).toContain('@container geography')
+    expect(styles).toContain('@container networks')
+    expect(src).not.toContain('lg:grid-cols-[minmax(0,360px)_minmax(0,1fr)]')
   })
 
   it('drills from a country row into that country’s access logs', () => {

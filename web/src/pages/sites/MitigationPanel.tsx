@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   Warning,
 } from '@phosphor-icons/react'
+import { UrlCcPanel } from './UrlCcPanel'
 import { AdaptiveCcPanel } from './AdaptiveCcPanel'
 import { validAdaptive } from './adaptive'
 import { Card, CardBody, CardHeader } from '@/components/ui/Card'
@@ -80,7 +81,7 @@ export function MitigationPanel() {
     <div className="flex flex-col gap-4">
       <RateLimitingEntryCard siteId={siteId} />
       <UnderAttackCard siteId={siteId} />
-      <ChallengeConfigCard siteId={siteId} />
+      <ChallengeConfigCard key={siteId} siteId={siteId} />
     </div>
   )
 }
@@ -278,10 +279,12 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
   const [sync, setSync] = useState<{ config: typeof serverConfig; failed: boolean } | null>(null)
   if (!sync || sync.config !== serverConfig || sync.failed !== loadFailed) {
     setSync({ config: serverConfig, failed: loadFailed })
-    if (serverConfig) {
+    // An independent URL rule save or background refresh must not discard
+    // unsaved changes to the general/proof-of-work form.
+    if (serverConfig && (!dirty || !config)) {
       setConfig({ ...defaultChallengeConfig(), ...serverConfig })
       setDirty(false)
-    } else if (loadFailed) {
+    } else if (loadFailed && !config) {
       setConfig(null)
     }
   }
@@ -437,7 +440,9 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
             </CardBody>
           </Card>
 
-          <AdaptiveCcPanel siteId={siteId} config={config} patch={patch} canWrite={canWrite} />
+          {serverConfig && <UrlCcPanel siteId={siteId} saved={serverConfig} canWrite={canWrite} />}
+          <AdaptiveCcPanel siteId={siteId} config={config} patch={patch} canWrite={canWrite}
+            urlAdaptive={!!serverConfig?.url_cc_rules?.some(rule => rule.enabled && rule.min_rps > 0)} />
 
           <Card>
             <CardHeader

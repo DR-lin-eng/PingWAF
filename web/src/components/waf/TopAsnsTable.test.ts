@@ -48,7 +48,8 @@ describe('ASN ranking wiring', () => {
     expect(tableBlock).toContain('formatAsn(r.asn)')
     // Unknown networks are localised instead of leaking the English fallback.
     expect(tableBlock).toContain('isUnknownAsnName')
-    expect(tableBlock).toContain("t('pages.traffic.asnUnknown', { asn: r.asn })")
+    expect(tableBlock).toContain("t('pages.traffic.unknownNetwork')")
+    expect(tableBlock).not.toContain("t('pages.traffic.asnUnknown', { asn: r.asn })")
   })
 
   it('has no row drill-down: the logs API has no ASN filter', () => {
@@ -72,6 +73,7 @@ describe('ASN ranking wiring', () => {
         'asnNumber',
         'share',
         'asnUnknown',
+        'unknownNetwork',
       ]) {
         expect(parsed.pages.traffic[key], `${lang}.pages.traffic.${key}`).toBeTruthy()
       }

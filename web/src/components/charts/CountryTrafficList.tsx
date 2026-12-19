@@ -32,8 +32,8 @@ export function CountryTrafficList({
   const interactive = typeof onSelect === 'function'
 
   return (
-    <div className={cn('flex min-w-0 flex-col', className)}>
-      <div className="flex items-center gap-3 border-b border-line px-1 pb-2 text-[11px] font-medium uppercase tracking-wide text-fg-subtle">
+    <div className={cn('traffic-country-list flex min-w-0 flex-col', className)}>
+      <div className="country-grid whitespace-nowrap border-b border-line px-1 pb-2 text-[11px] font-medium uppercase tracking-wide text-fg-subtle">
         <span className="w-5 shrink-0" aria-hidden="true" />
         <span className="min-w-0 flex-1">
           {t('pages.traffic.countryList.country')}
@@ -41,7 +41,7 @@ export function CountryTrafficList({
         <span className="shrink-0 text-right">
           {t('pages.traffic.countryList.requests')}
         </span>
-        <span className="w-28 shrink-0 text-right">
+        <span className="text-right">
           {t('pages.traffic.countryList.share')}
         </span>
         {interactive && <span className="h-3 w-3 shrink-0" aria-hidden="true" />}
@@ -71,19 +71,19 @@ export function CountryTrafficList({
                 </span>
               </span>
               <span
-                className="shrink-0 text-right text-[13px] tabular-nums text-fg"
+                className="whitespace-nowrap text-right text-[13px] tabular-nums text-fg"
                 title={formatRawValue(row.requests) ?? undefined}
               >
                 {formatCompactNumber(row.requests)}
               </span>
-              <span className="flex w-28 shrink-0 items-center justify-end gap-2">
-                <span className="h-1.5 w-14 overflow-hidden rounded-full bg-recessed">
+              <span className="flex items-center justify-end gap-2">
+                <span className="country-bar h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-recessed">
                   <span
                     className="block h-full rounded-full bg-brand"
                     style={{ width: `${Math.max(2, Math.min(100, row.share * 100))}%` }}
                   />
                 </span>
-                <span className="w-11 text-right text-[11px] tabular-nums text-fg-subtle">
+                <span className="w-12 shrink-0 whitespace-nowrap text-right text-xs tabular-nums text-fg-subtle">
                   {formatPercent(row.share)}
                 </span>
               </span>
@@ -104,12 +104,12 @@ export function CountryTrafficList({
                   onClick={() => onSelect?.(row.code)}
                   aria-label={label}
                   title={t('pages.traffic.countryList.viewLogs', { country: name })}
-                  className="group flex w-full items-center gap-3 px-1 py-2 text-left transition-colors hover:bg-recessed"
+                  className="group country-grid w-full px-1 py-2 text-left transition-colors hover:bg-recessed"
                 >
                   {content}
                 </button>
               ) : (
-                <div className="flex items-center gap-3 px-1 py-2">{content}</div>
+                <div className="country-grid px-1 py-2">{content}</div>
               )}
             </li>
           )

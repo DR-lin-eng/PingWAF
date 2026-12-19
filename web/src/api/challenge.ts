@@ -1,5 +1,5 @@
 import { apiClient } from './client'
-import type { AdaptiveReport, ChallengeConfig, UpdateChallengeRequest } from './types'
+import type { AdaptiveReport, ChallengeConfig, HotPath, UpdateChallengeRequest, UrlCcReport } from './types'
 
 /**
  * CC protection / challenge — `/api/v1/sites/{siteId}/challenge`.
@@ -16,6 +16,12 @@ export const challengeApi = {
   status: (siteId: string) =>
     apiClient.get<AdaptiveReport[]>('/sites/' + siteId + '/challenge/status'),
 
+  urlStatus: (siteId: string) =>
+    apiClient.get<UrlCcReport[]>('/sites/' + siteId + '/challenge/url-status'),
+
+  hotPaths: (siteId: string) =>
+    apiClient.get<{ items: HotPath[]; truncated: boolean }>('/sites/' + siteId + '/challenge/hot-paths'),
+
   update: (siteId: string, data: UpdateChallengeRequest) =>
     apiClient.put<ChallengeConfig>(`/sites/${siteId}/challenge`, data),
 }
@@ -25,6 +31,7 @@ export function defaultChallengeConfig(): ChallengeConfig {
   return {
     enabled: false,
     under_attack_mode: false,
+    url_cc_rules: [],
     adaptive_enabled: false,
     adaptive_min_rps: 30,
     adaptive_latency_ms: 800,
