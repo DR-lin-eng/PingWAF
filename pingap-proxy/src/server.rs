@@ -2614,6 +2614,18 @@ impl ProxyHttp for Server {
         defer!(debug!(target: LOG_TARGET, "<-- upstream response filter"););
         // Ahead of the plugins: whatever they do with the response, the gzip
         // fallback decides first whether this body reaches the client encoded.
+        // The connection hook stores a negative start offset. Finish it
+        // before plugins sample origin health. Interim 1xx responses must
+        // not consume the timer intended for the final response.
+        if !upstream_response.status.is_informational()
+            || upstream_response.status == StatusCode::SWITCHING_PROTOCOLS
+        {
+            ctx.timing.upstream_processing = get_latency(
+                &ctx.timing.created_at,
+                &ctx.timing.upstream_processing,
+            )
+            .map(|elapsed| elapsed.max(0));
+        }
         self.apply_upstream_gzip_fallback(ctx, upstream_response);
         self.handle_upstream_response_plugin(session, ctx, upstream_response)?;
         #[cfg(feature = "tracing")]
@@ -2631,11 +2643,6 @@ impl ProxyHttp for Server {
             let _ = upstream_response
                 .insert_header(&HTTP_HEADER_NAME_X_REQUEST_ID, id);
         }
-
-        ctx.timing.upstream_processing = get_latency(
-            &ctx.timing.created_at,
-            &ctx.timing.upstream_processing,
-        );
 
         if let Some(upstream_instance) = &ctx.upstream.upstream_instance {
             upstream_instance
@@ -3545,6 +3552,67 @@ value = 'proxy_set_headers = ["name:value"]'
         fn get(&self, _name: &str) -> Option<Arc<dyn Plugin>> {
             Some(self.plugin.clone())
         }
+    }
+
+    #[tokio::test]
+    async fn origin_latency_is_final_before_response_plugins_run() {
+        struct LatencyProbe(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl Plugin for LatencyProbe {
+            fn handle_upstream_response(
+                &self,
+                _session: &mut Session,
+                ctx: &mut Ctx,
+                header: &mut ResponseHeader,
+            ) -> pingora::Result<ResponsePluginResult> {
+                if header.status.is_success() {
+                    self.0.store(
+                        ctx.timing
+                            .upstream_processing
+                            .unwrap_or_default()
+                            .max(0) as usize,
+                        Ordering::SeqCst,
+                    );
+                }
+                Ok(ResponsePluginResult::Unchanged)
+            }
+        }
+        let seen = Arc::new(AtomicUsize::default());
+        let server = new_server_with(Some(Arc::new(CountingPluginProvider {
+            plugin: Arc::new(LatencyProbe(seen.clone())),
+        })));
+        let mock_io = Builder::new()
+            .read(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let location = server.location_provider.get("lo").unwrap();
+        let mut ctx = Ctx {
+            plugins: location.plugins_for(server.plugin_provider.as_ref()),
+            ..Default::default()
+        };
+        ctx.timing.created_at = Instant::now() - Duration::from_millis(650);
+        ctx.timing.upstream_processing = Some(-100);
+        let mut early = ResponseHeader::build(103, None).unwrap();
+        server
+            .upstream_response_filter(&mut session, &mut early, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(ctx.timing.upstream_processing, Some(-100));
+        let mut final_response = ResponseHeader::build(200, None).unwrap();
+        server
+            .upstream_response_filter(
+                &mut session,
+                &mut final_response,
+                &mut ctx,
+            )
+            .await
+            .unwrap();
+        assert!(seen.load(Ordering::SeqCst) >= 550);
+        assert_eq!(
+            Some(seen.load(Ordering::SeqCst) as i32),
+            ctx.timing.upstream_processing
+        );
     }
 
     /// Server plus the counters of the single plugin every location resolves to.
