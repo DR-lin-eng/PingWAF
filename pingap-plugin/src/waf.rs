@@ -24,6 +24,9 @@
 //! Verdicts map onto the proxy pipeline: `Pass`/`Monitor` continue, `Block`
 //! returns 403, and `Challenge` delegates to the challenge subsystem.
 
+mod traffic;
+pub(crate) use traffic::SKIP_CC;
+
 use super::{
     Error, get_bool_conf, get_hash_key, get_int_conf_or_default, get_str_conf,
     get_str_slice_conf,
@@ -742,6 +745,10 @@ struct SiteContext {
     policy: AccessPolicy,
     /// Bot protection (UA classification); `None` when disabled.
     bot: Option<BotPolicy>,
+    crs_enforce: Option<bool>,
+    hello: Option<Arc<arc_swap::ArcSwapOption<[u8; 32]>>>,
+    automation: Vec<traffic::Exception>,
+    adaptive: Option<traffic::Adaptive>,
     /// AI crawler families with an explicit action; empty when the site has
     /// no AI crawler policy.
     ai_bots: Vec<AiBotRule>,
@@ -808,6 +815,20 @@ impl SiteContext {
                 .filter(|cfg| cfg.enabled && cfg.mode != CacheWafMode::Off)
                 .map(|cfg| Arc::new(build_site_engine(cfg, &ip_groups))),
             policy: AccessPolicy::build(site_rules),
+            hello: site_rules
+                .bot_protection
+                .as_ref()
+                .filter(|b| {
+                    b.enabled
+                        && b.methods.tls_fingerprint
+                        && !site_rules.proxy_trust.enabled
+                })
+                .and_then(|_| PingWafAgent::instance())
+                .map(|a| a.rule_cache.hello_sample(&site_rules.site_id)),
+            automation: traffic::Exception::compile(
+                site_rules.bot_protection.as_ref(),
+            ),
+            adaptive: traffic::Adaptive::build(site_rules),
             bot: site_rules
                 .bot_protection
                 .as_ref()
@@ -826,9 +847,23 @@ impl SiteContext {
                         policy.enabled && policy.is_valid()
                     })
             }),
+            crs_enforce: waf_cfg.and_then(|c| match c.crs_mode.as_str() {
+                "monitor" => Some(false),
+                "block" => Some(true),
+                _ => None,
+            }),
             inspect_body: waf_cfg
                 .filter(|cfg| cfg.enabled && cfg.mode != CacheWafMode::Off)
-                .is_some_and(|cfg| cfg.advanced_mode),
+                .is_some_and(|cfg| {
+                    cfg.advanced_mode
+                        || cfg.custom_rules.iter().any(|r| {
+                            r.enabled
+                                && r.id.starts_with("sub-")
+                                && r.mode != CacheWafMode::Off
+                                && r.expression.contains("request.body")
+                        })
+                        || matches!(cfg.crs_mode.as_str(), "monitor" | "block")
+                }),
             // Keep the raw wire value: a 0 here means "site unset", and
             // rewriting it to the default would silently override the
             // plugin's global conf at withholding time.
@@ -924,13 +959,20 @@ pub(crate) fn lookup_country(ip: &str) -> Option<String> {
 /// Same as [`lookup_country`] for an already parsed address, so the request
 /// hot path parses the client ip once for every consumer.
 pub(crate) fn lookup_country_addr(addr: IpAddr) -> Option<String> {
+    if let Some(country) =
+        PingWafAgent::instance().and_then(|a| a.rule_cache.assets.country(addr))
+    {
+        return Some(country);
+    }
     GEO_DB
         .lookup_country_code(addr)
         .map(|code| code.as_ref().to_string())
 }
 
 fn lookup_asn_addr(addr: IpAddr) -> Option<u32> {
-    GEO_DB.lookup_asn(addr)
+    PingWafAgent::instance()
+        .and_then(|a| a.rule_cache.assets.asn(addr))
+        .or_else(|| GEO_DB.lookup_asn(addr))
 }
 
 /// Parses a configured ASN, which operators write either bare or with an `AS`
@@ -1291,6 +1333,8 @@ enum BotAction {
 /// ranges, and the action for everything that does not look like a browser.
 struct BotPolicy {
     whitelist: Vec<String>,
+    methods: pingwaf_agent::cache::BotMethods,
+    blocked_tls: HashSet<[u8; 32]>,
     action: BotAction,
     /// Client IPs inside any of these ranges count as verified bots without
     /// further inspection. The control plane expands the configured IP group
@@ -1324,6 +1368,15 @@ impl BotPolicy {
             _ => BotAction::Block,
         };
         Some(Self {
+            methods: cfg.methods.clone(),
+            blocked_tls: cfg
+                .blocked_tls_fingerprints
+                .iter()
+                .filter_map(|hex| {
+                    let mut bytes = [0; 32];
+                    hex::decode_to_slice(hex, &mut bytes).ok().map(|_| bytes)
+                })
+                .collect(),
             whitelist: cfg
                 .known_bots_whitelist
                 .iter()
@@ -1375,10 +1428,21 @@ impl BotPolicy {
     /// receives the configured action. User-agent matching is ASCII
     /// case-insensitive without lowercasing, so the common pass-through
     /// path allocates nothing.
+    #[cfg(test)]
     async fn evaluate(
         &self,
         client_ip: Option<IpAddr>,
         user_agent: &str,
+    ) -> BotDecision {
+        self.classify(client_ip, user_agent, &traffic::Signals::default())
+            .await
+    }
+
+    async fn classify(
+        &self,
+        client_ip: Option<IpAddr>,
+        user_agent: &str,
+        signals: &traffic::Signals,
     ) -> BotDecision {
         if let Some(ip) = client_ip
             // The ranges are stored canonical (`canonical_net`), so a mapped
@@ -1414,7 +1478,49 @@ impl BotPolicy {
         {
             return BotDecision::Pass;
         }
-        if is_browser_ua(user_agent) {
+        let browser = is_browser_ua(user_agent);
+        if self.methods.tls_fingerprint
+            && let Some(digest) = signals.tls
+        {
+            // Generic OpenSSL DEFAULT offered by a client claiming to be a
+            // modern browser is inconsistent. A generic library fingerprint
+            // alone is not evidence against a machine-to-machine client.
+            const OPENSSL_DEFAULT: [u8; 32] = [
+                0x97, 0x7b, 0x16, 0x1d, 0xa4, 0x6b, 0xf8, 0x5d, 0x0c, 0xa4,
+                0xd8, 0x9d, 0x7a, 0x0c, 0x3f, 0xb9, 0x05, 0x88, 0x9b, 0x33,
+                0xa0, 0x5e, 0x30, 0x1e, 0xcd, 0x1a, 0x04, 0x4f, 0x25, 0x5a,
+                0x59, 0x9c,
+            ];
+            if self.blocked_tls.contains(&digest)
+                || (browser && digest == OPENSSL_DEFAULT)
+            {
+                let mut denial = self.denial(format!(
+                    "TLS ClientHello cipher fingerprint {}",
+                    hex::encode(digest)
+                ));
+                denial.rule_id = "bot_tls".into();
+                return self.decide(denial);
+            }
+        }
+        if self.methods.behavioral_analysis && signals.automated() {
+            let mut denial = self.denial(format!(
+                "{} requests, {} consecutive hits to one route in 10s",
+                signals.hits, signals.repeats
+            ));
+            denial.rule_id = "bot_behavior".into();
+            return self.decide(denial);
+        }
+        if !self.methods.ua_analysis.unwrap_or(true) || browser {
+            // Missing JS proof is a reason to ask for proof, never a
+            // positive bot verdict. Do not turn API requests into HTML.
+            if self.methods.js_detection && signals.html && !signals.cleared {
+                let mut denial = self.denial(
+                    "HTML navigation needs browser verification".into(),
+                );
+                denial.challenge = true;
+                denial.rule_id = "bot_js".into();
+                return self.decide(denial);
+            }
             return BotDecision::Pass;
         }
         let detail = if user_agent.is_empty() {
@@ -3012,11 +3118,16 @@ static PENDING_BODIES: BodyBudget = BodyBudget::new(LOG_BODY_BUDGET_BYTES);
 struct BodyCharge {
     budget: &'static BodyBudget,
     held: usize,
+    access_slot: bool,
 }
 
 impl BodyCharge {
     fn new(budget: &'static BodyBudget) -> Self {
-        Self { budget, held: 0 }
+        Self {
+            budget,
+            held: 0,
+            access_slot: false,
+        }
     }
 
     /// Charges `bytes` more. Returns false, charging nothing, when the pool's
@@ -3040,17 +3151,41 @@ impl BodyCharge {
 impl Drop for BodyCharge {
     fn drop(&mut self) {
         self.budget.release(self.held);
+        if self.access_slot {
+            ACCESS_SLOTS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
-fn register_pending_access(request_id: &str, pending: PendingAccess) {
-    if PENDING_ACCESS.len() >= PENDING_ACCESS_MAX_ENTRIES {
+static ACCESS_SLOTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static ACCESS_SWEEP: AtomicU64 = AtomicU64::new(0);
+
+fn register_pending_access(request_id: &str, mut pending: PendingAccess) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let reserve = || {
+        ACCESS_SLOTS
+            .try_update(Relaxed, Relaxed, |n| {
+                (n < PENDING_ACCESS_MAX_ENTRIES).then_some(n + 1)
+            })
+            .is_ok()
+    };
+    if !reserve() {
+        let now = unix_now();
+        let last = ACCESS_SWEEP.load(Relaxed);
+        if now.saturating_sub(last) < 5
+            || ACCESS_SWEEP
+                .compare_exchange(last, now, Relaxed, Relaxed)
+                .is_err()
+        {
+            return;
+        }
         PENDING_ACCESS.retain(|_, v| v.start.elapsed() < PENDING_ACCESS_TTL);
-        if PENDING_ACCESS.len() >= PENDING_ACCESS_MAX_ENTRIES {
-            // Fail-open on the enrichment only: no facts for this request.
+        if !reserve() {
             return;
         }
     }
+    pending.body_charge.access_slot = true;
     PENDING_ACCESS.insert(request_id.to_string(), pending);
 }
 
@@ -3591,15 +3726,9 @@ fn emit_generated_access(
 /// never appeared in `analytics/status-codes`. Reuses an existing pending
 /// entry when the WAF plugin already made one; otherwise rebuilds the facts
 /// from the session.
-/// Emits the access-log entry for a response the challenge plugin generated.
-///
-/// `site_id` here is the **host** the challenge engine binds its clearance
-/// cookie to, not the site UUID: the challenge plugin only knows the host, and
-/// the cookie's `site_id` claim has always been the host. The control plane
-/// parses it as a UUID, so challenge rows land in `access_logs` with a NULL
-/// `site_id` (visible globally, absent from per-site views). Passing the host
-/// is therefore intentional and must not be "fixed" by inventing a UUID;
-/// closing that gap needs the host→site mapping on the control plane.
+/// The clearance cookie uses a host, whereas log shipping requires the
+/// synced site UUID. Resolve it before logging gate decisions. Verification
+/// retries have no registered request and must not consume pending entries.
 pub(crate) fn emit_challenge_access(
     session: &Session,
     ctx: &Ctx,
@@ -3613,11 +3742,54 @@ pub(crate) fn emit_challenge_access(
     let Some(request_id) = ctx.state.request_id.clone() else {
         return;
     };
-    if PENDING_ACCESS.contains_key(&request_id) {
-        emit_generated_access(Some(&agent), &request_id, response);
-        return;
-    }
     let req_header = session.req_header();
+    let Some(rules) = agent.get_rules_for_domain(site_id) else {
+        return;
+    };
+    let verify = req_header.uri.path() == VERIFY_ENDPOINT
+        && req_header.method == http::Method::POST;
+    let country = lookup_country(client_ip).unwrap_or_default();
+    if !verify {
+        let is_challenge =
+            response.status == http::StatusCode::SERVICE_UNAVAILABLE;
+        agent.log_security_event(SecurityEvent {
+            site_id: rules.site_id.to_string(),
+            request_id: request_id.clone(),
+            client_ip: client_ip.into(),
+            method: req_header.method.as_str().into(),
+            scheme: if ctx.conn.tls_version.is_some() {
+                "https"
+            } else {
+                "http"
+            }
+            .into(),
+            protocol: format!("{:?}", req_header.version),
+            host: site_id.to_owned(),
+            path: req_header.uri.path().into(),
+            query_string: String::new(),
+            rule_id: "cc_gate".into(),
+            enforced_rule_id: "cc_gate".into(),
+            rule_name: "CC protection".into(),
+            event_type: "challenge".into(),
+            action: if is_challenge { "challenge" } else { "block" }.into(),
+            score: 0,
+            details: "CC gate".into(),
+            response_status: response.status.as_u16() as u32,
+            user_agent: req_header
+                .headers
+                .get(http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .into(),
+            country_code: country.clone(),
+            matched_tags: Vec::new(),
+            user_identity: String::new(),
+        });
+        if PENDING_ACCESS.contains_key(&request_id) {
+            emit_generated_access(Some(&agent), &request_id, response);
+            return;
+        }
+    }
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut user_agent = String::new();
     let mut referer = String::new();
@@ -3646,7 +3818,7 @@ pub(crate) fn emit_challenge_access(
         _ => "HTTP/1.1",
     };
     let pending = PendingAccess {
-        site_id: site_id.to_string(),
+        site_id: rules.site_id.to_string(),
         client_ip: client_ip.to_string(),
         method: req_header.method.as_str().to_string(),
         scheme: scheme.to_string(),
@@ -3662,10 +3834,7 @@ pub(crate) fn emit_challenge_access(
             .clone()
             .unwrap_or_default()
             .to_string(),
-        country_code: String::new(),
-        // No `RequestData` on this path, so the country is unknown; the
-        // address is right here, though, and one embedded-database lookup
-        // keeps challenged requests in the ASN ranking.
+        country_code: country,
         asn: client_ip
             .parse()
             .ok()
@@ -3692,8 +3861,13 @@ pub(crate) fn emit_challenge_access(
         path_bypasses_rate_limit: false,
         start: Instant::now(),
     };
-    PENDING_ACCESS.insert(request_id.clone(), pending);
-    emit_generated_access(Some(&agent), &request_id, response);
+    let limit = pending.body_limit;
+    emit_access(
+        &agent,
+        &request_id,
+        pending,
+        ResponseFacts::from_generated(response, limit),
+    );
 }
 
 /// Header the WAF and every other edge defence stamps on a response they
@@ -4792,7 +4966,20 @@ impl WafPlugin {
             _ => {},
         }
         let mut verdict = match choice {
-            EngineChoice::Site(engine) => engine.inspect(request_data),
+            EngineChoice::Site(engine) => {
+                // Apply CRS once, with the final body. The compiled instance
+                // is shared across all sites and swapped outside the hot path.
+                let crs = context
+                    .and_then(|s| s.crs_enforce)
+                    .filter(|_| !defer_events)
+                    .and_then(|enforce| {
+                        Some((agent?.rule_cache.assets.crs()?, enforce))
+                    });
+                engine.inspect_with_crs(
+                    request_data,
+                    crs.as_ref().map(|(c, enforce)| (c.as_ref(), *enforce)),
+                )
+            },
             EngineChoice::Base => {
                 let guard =
                     self.engine.read().unwrap_or_else(|e| e.into_inner());
@@ -4884,6 +5071,9 @@ impl WafPlugin {
             else {
                 return String::new();
             };
+            if id.starts_with("OWASP-CRS-") {
+                return id.clone();
+            }
             context
                 .and_then(|context| context.rule_name(id))
                 .unwrap_or_default()
@@ -5831,11 +6021,59 @@ impl Plugin for WafPlugin {
             }
         }
 
-        if !bypasses("bot")
-            && let Some(bot) = context.as_ref().and_then(|ctx| ctx.bot.as_ref())
+        // An exact node exemption never returns Continue early: all
+        // unrelated protections must still run, even after JS clearance.
+        let node = context.as_ref().and_then(|site| {
+            site.automation
+                .iter()
+                .find(|rule| rule.matches(client_addr, &request_data))
+        });
+        let skip_cc = node.is_some_and(traffic::Exception::skips_cc);
+        if skip_cc {
+            ctx.features
+                .get_or_insert_with(Default::default)
+                .plugin_state
+                .get_or_insert_with(Default::default)
+                .insert(traffic::SKIP_CC, Box::new(()));
+        }
+        let bot = context
+            .as_ref()
+            .and_then(|site| site.bot.as_ref())
+            .filter(|_| node.is_none() && !bypasses("bot"));
+        let adaptive = context
+            .as_ref()
+            .and_then(|site| site.adaptive.as_ref())
+            .filter(|a| {
+                !skip_cc
+                    && !bypasses("challenge")
+                    && !bypasses("rate_limit")
+                    && a.applies(&path)
+            });
+        let signals = context
+            .as_ref()
+            .filter(|_| bot.is_some() || adaptive.is_some())
+            .map(|site| {
+                traffic::Signals::collect(
+                    site,
+                    &site_id,
+                    &request_data,
+                    client_addr,
+                    ctx,
+                )
+            })
+            .unwrap_or_default();
+        if let Some(sample) = context.as_ref().and_then(|s| s.hello.as_ref())
+            && let Some(digest) = signals.tls
+            && sample.load().as_deref() != Some(&digest)
         {
-            match bot.evaluate(client_addr, &user_agent).await {
+            sample.store(Some(Arc::new(digest)));
+        }
+        if let Some(bot) = bot {
+            match bot.classify(client_addr, &user_agent, &signals).await {
                 BotDecision::Pass => {},
+                BotDecision::Deny(denial)
+                    if denial.challenge
+                        && (signals.cleared || bypasses("challenge")) => {},
                 BotDecision::Deny(denial) => {
                     if observe {
                         Self::log_observed(
@@ -5893,6 +6131,77 @@ impl Plugin for WafPlugin {
                         "bot",
                     );
                 },
+            }
+        }
+
+        if let Some(mitigation) =
+            adaptive.and_then(|a| a.assess(&signals, ctx, observe))
+        {
+            let challenge = mitigation == traffic::Mitigation::Challenge;
+            let action = if challenge {
+                WafAction::Challenge
+            } else {
+                WafAction::Block
+            };
+            let reason = "adaptive CC: sustained anomalous traffic";
+            if observe {
+                Self::log_observed(
+                    &site_id,
+                    &request_id,
+                    &host,
+                    &request_data,
+                    action,
+                    "adaptive_cc",
+                    reason,
+                    "Adaptive CC",
+                    "rate_limit",
+                );
+            } else {
+                let verdict = WafVerdict {
+                    action,
+                    score: 0,
+                    matched_rules: vec!["adaptive_cc".into()],
+                    enforced_rule_id: Some("adaptive_cc".into()),
+                    details: reason.into(),
+                    breakdown: ScoreBreakdown::clean(),
+                };
+                Self::log_event(
+                    &site_id,
+                    &request_id,
+                    &host,
+                    &request_data,
+                    &verdict,
+                    "Adaptive CC",
+                    "rate_limit",
+                );
+                let (response, challenged) = if challenge {
+                    let url = if query.is_empty() {
+                        path
+                    } else {
+                        format!("{path}?{query}")
+                    };
+                    let outcome = mint_challenge(MintRequest {
+                        request_id: &request_id,
+                        original_url: &url,
+                        site_id: &host,
+                        client_ip: &request_data.client_ip,
+                        user_agent: &user_agent,
+                        request_rate: signals.hits.saturating_mul(6),
+                        kind: ChallengeKind::Js,
+                        fallback: self.mint_fallback,
+                        fallback_rate_threshold: u32::MAX,
+                    });
+                    let challenged = outcome.is_challenge();
+                    (outcome.into_response(), challenged)
+                } else {
+                    (rate_limit_page(&request_id, reason, 5), false)
+                };
+                let response = stamp_mitigated(response, challenged);
+                backfill_pending_facts(&request_id, &request_data);
+                emit_generated_access(agent.as_ref(), &request_id, &response);
+                return Ok(RequestPluginResult::Respond(with_server_timing(
+                    response, ctx, session, started,
+                )));
             }
         }
 
@@ -6728,6 +7037,8 @@ impl Plugin for WafPlugin {
             return Ok(ResponsePluginResult::Unchanged);
         }
 
+        traffic::record_origin(ctx, status);
+
         // Consume the pending state exactly once. Requests served
         // locally or from cache do not require response accounting.
         let pending = ctx
@@ -7117,6 +7428,7 @@ ml_threshold = 0.75
         monitor_stacks: Vec<String>,
     ) -> CacheWafConfig {
         CacheWafConfig {
+            crs_mode: String::new(),
             enabled: true,
             mode: CacheWafMode::Block,
             paranoia_level: 2,
@@ -10738,6 +11050,67 @@ inspect_body = true"###,
     }
 
     #[tokio::test]
+    async fn bot_detectors_are_independent_and_respect_clearance() {
+        use traffic::Signals;
+        let mut policy = BotPolicy::build(&CacheBotProtection {
+            enabled: true,
+            action: CacheWafAction::Block,
+            known_bots_whitelist: Vec::new(),
+            verified_bot_ranges: Vec::new(),
+            dns_verification_enabled: false,
+            methods: pingwaf_agent::cache::BotMethods {
+                ua_analysis: Some(false),
+                js_detection: true,
+                tls_fingerprint: true,
+                behavioral_analysis: true,
+            },
+            automation_exceptions: Vec::new(),
+            blocked_tls_fingerprints: vec![hex::encode([17u8; 32])],
+        })
+        .unwrap();
+        let ordinary = Signals::default();
+        assert!(matches!(
+            policy.classify(None, "Node/1", &ordinary).await,
+            BotDecision::Pass
+        ));
+        let mut html = Signals {
+            html: true,
+            ..Default::default()
+        };
+        assert!(
+            matches!(policy.classify(None,"browser",&html).await,BotDecision::Deny(d) if d.challenge && d.rule_id=="bot_js")
+        );
+        html.cleared = true;
+        assert!(matches!(
+            policy.classify(None, "browser", &html).await,
+            BotDecision::Pass
+        ));
+        html.tls = Some([17; 32]);
+        assert!(
+            matches!(policy.classify(None,"browser",&html).await,BotDecision::Deny(d) if !d.challenge && d.rule_id=="bot_tls")
+        );
+        policy.methods.tls_fingerprint = false;
+        assert!(matches!(
+            policy.classify(None, "browser", &html).await,
+            BotDecision::Pass
+        ));
+        let burst = Signals {
+            hits: 80,
+            repeats: 80,
+            ..Default::default()
+        };
+        policy.action = BotAction::Log;
+        assert!(
+            matches!(policy.classify(None,"browser",&burst).await,BotDecision::LogOnly(d) if d.rule_id=="bot_behavior")
+        );
+        policy.methods.behavioral_analysis = false;
+        assert!(matches!(
+            policy.classify(None, "browser", &burst).await,
+            BotDecision::Pass
+        ));
+    }
+
+    #[tokio::test]
     async fn bot_ua_classification() {
         let policy = BotPolicy::build(&CacheBotProtection {
             enabled: true,
@@ -10745,6 +11118,9 @@ inspect_body = true"###,
             known_bots_whitelist: vec!["Googlebot".to_string()],
             verified_bot_ranges: Vec::new(),
             dns_verification_enabled: false,
+            methods: Default::default(),
+            automation_exceptions: Vec::new(),
+            blocked_tls_fingerprints: Vec::new(),
         })
         .unwrap();
 
@@ -10800,6 +11176,9 @@ inspect_body = true"###,
             known_bots_whitelist: Vec::new(),
             verified_bot_ranges: Vec::new(),
             dns_verification_enabled: false,
+            methods: Default::default(),
+            automation_exceptions: Vec::new(),
+            blocked_tls_fingerprints: Vec::new(),
         };
         assert!(BotPolicy::build(&cfg(CacheWafAction::Allow)).is_none());
 
@@ -10826,6 +11205,9 @@ inspect_body = true"###,
                 "not-a-range".to_string(),
             ],
             dns_verification_enabled: false,
+            methods: Default::default(),
+            automation_exceptions: Vec::new(),
+            blocked_tls_fingerprints: Vec::new(),
         })
         .unwrap();
         assert_eq!(policy.verified_ranges.len(), 3);
@@ -10879,6 +11261,9 @@ inspect_body = true"###,
                 "not-a-range".to_string(),
             ],
             dns_verification_enabled: false,
+            methods: Default::default(),
+            automation_exceptions: Vec::new(),
+            blocked_tls_fingerprints: Vec::new(),
         })
         .unwrap();
         // The malformed entry is still dropped; the mapped ones compile.

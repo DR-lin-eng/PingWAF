@@ -16,6 +16,11 @@ service ControlPlane {
   // Rule synchronization (server pushes rules to agent)
   rpc SyncRules(SyncRulesRequest) returns (stream RuleBundle);
 
+  // Per-agent, never repeated inside a multi-site rule bundle.
+  rpc SyncAsset(AssetRequest) returns (stream AssetChunk);
+  // Cold start only. No request details or other agents' data are returned.
+  rpc GetCcBaseline(CcBaselineRequest) returns (CcBaselineReply);
+
   // Log shipping (agent streams logs to server)
   rpc ShipLogs(stream LogEntry) returns (LogAck);
 
@@ -219,6 +224,8 @@ message AgentHeartbeat {
   // the control plane keeps its own backend facts.
   string tls_backend = 29;
   bool pq_available = 30;
+  // Last verified edge digests. Missing when using an older agent.
+  map<string, string> asset_digests = 31;
 }
 
 /// The TLS posture an origin probe observed for one pool.
@@ -286,6 +293,40 @@ message SiteStatus {
   // site is self-signed or has no certificate. Lets the control plane update
   // the right ACME row when one certificate is shared by several sites.
   string certificate_id = 13;
+  AdaptiveCcStatus adaptive_cc = 14;
+  // Latest observed direct TLS cipher digest, only when explicitly enabled.
+  string tls_client_hello = 15;
+}
+
+// Last completed sampling window at this edge. Counters contain no addresses.
+message AdaptiveCcStatus {
+  uint32 level = 1; // 0 normal, 1 watch, 2 challenge, 3 shed
+  double requests_per_second = 2;
+  double baseline_rps = 3;
+  uint32 origin_latency_ms = 4;
+  uint32 origin_error_percent = 5;
+  uint32 active_requests = 6;
+  uint64 mitigated = 7;
+  uint32 healthy_windows = 8;
+  uint32 suspicious_percent = 9;
+  bool observe = 10;
+  uint32 baseline_latency_ms = 11;
+  uint32 hot_route_percent = 12;
+  uint32 origin_samples = 13;
+  bool seeded_from_logs = 14;
+}
+
+message AdaptiveCcConfig {
+  uint32 min_rps = 1;
+  uint32 latency_ms = 2;
+  uint32 error_percent = 3;
+}
+
+message AutomationException {
+  string cidr = 1;
+  string path = 2;
+  string method = 3;
+  bool skip_cc = 4;
 }
 
 // One host probe sample, taken every few seconds by the agent's probe thread.
@@ -391,6 +432,31 @@ message FlushLogsCommand {
 // ============================================================
 // Rule Synchronization
 // ============================================================
+
+message CcBaselineRequest {
+  string agent_token = 1;
+  string site_id = 2;
+}
+
+message CcBaselineReply {
+  double rps = 1;
+  double latency_ms = 2;
+  uint32 minutes = 3;
+}
+
+message AssetRequest {
+  string agent_token = 1;
+  string kind = 2;     // asn, country or crs
+  string current_sha256 = 3;
+}
+
+// An empty stream means unchanged. A single clear frame withdraws an
+// asset intentionally. Invalid/missing downloads leave the last good copy.
+message AssetChunk {
+  string sha256 = 1;
+  bytes data = 2;
+  bool clear = 3;
+}
 
 message SyncRulesRequest {
   string agent_id = 1;
@@ -841,6 +907,7 @@ message WafConfig {
   // Separate from custom_rules so older agents can never interpret a
   // scoped exception as an unconditional WAF allow.
   repeated WafRuleException rule_exceptions = 47;
+  string crs_mode = 48; // empty/off, monitor, block
 }
 
 message WafAutoBan {
@@ -1024,6 +1091,8 @@ message ChallengeConfig {
   // solution verification. Zero means "unset" (agent falls back to 120 / 300).
   uint32 issue_limit_per_minute = 15;
   uint32 verify_limit_per_minute = 16;
+  // Absence preserves the fixed CC policy on existing deployments.
+  AdaptiveCcConfig adaptive_cc = 17;
 }
 
 enum ChallengeLevel {
@@ -1049,6 +1118,15 @@ message BotProtectionConfig {
   // the IP group the site's bot protection references (the agent never sees
   // group identities).
   repeated string verified_bot_ranges = 6;
+  optional bool ua_analysis = 7; // pre-v2 agents only ran UA checks
+  bool js_detection = 8;
+  bool tls_fingerprint = 9;
+  bool behavioral_analysis = 10;
+  repeated AutomationException automation_exceptions = 11;
+  repeated string blocked_tls_fingerprints = 12;
+  // The legacy enabled bit controls UA-only agents. New edges use this
+  // master switch so disabling UA cannot turn it back on during rollout.
+  optional bool detectors_enabled = 13;
 }
 
 message RewriteRule {

@@ -771,6 +771,16 @@ impl WafEngine {
     /// event log distinguishes "a block rule was suppressed" from "a rule
     /// configured to log fired".
     pub fn inspect(&self, request: &RequestData) -> WafVerdict {
+        self.inspect_with_crs(request, None)
+    }
+
+    /// The same normalization and scan budget apply to the optional CRS.
+    /// A local Allow wins, and the caller can only lower the site's mode.
+    pub fn inspect_with_crs(
+        &self,
+        request: &RequestData,
+        crs: Option<(&crate::crs::Crs, bool)>,
+    ) -> WafVerdict {
         if self.mode == WafMode::Off {
             return WafVerdict::pass();
         }
@@ -784,18 +794,22 @@ impl WafEngine {
         // everything". Skip the body instead, keep scanning the headers/URL,
         // and mark the verdict so the gap is visible.
         match ScanBudgetGuard::try_acquire(estimated_scan_bytes(request)) {
-            Some(_scan_budget) => self.inspect_reserved(request),
-            None => self.inspect_without_body(request),
+            Some(_scan_budget) => self.inspect_reserved(request, crs),
+            None => self.inspect_without_body(request, crs),
         }
     }
 
     /// Inspects `request` with the body removed, after the scan budget was
     /// found exhausted. Header/URL/query rules still apply; the skipped body
     /// is recorded in the verdict instead of turning into a global Block.
-    fn inspect_without_body(&self, request: &RequestData) -> WafVerdict {
+    fn inspect_without_body(
+        &self,
+        request: &RequestData,
+        crs: Option<(&crate::crs::Crs, bool)>,
+    ) -> WafVerdict {
         let mut stripped = request.clone();
         stripped.body = None;
-        let mut verdict = self.inspect_reserved(&stripped);
+        let mut verdict = self.inspect_reserved(&stripped, crs);
         verdict
             .matched_rules
             .push("scan_budget_body_skipped".to_string());
@@ -809,7 +823,11 @@ impl WafEngine {
     }
 
     /// Inspects `request` with the scan budget already reserved by [`inspect`].
-    fn inspect_reserved(&self, request: &RequestData) -> WafVerdict {
+    fn inspect_reserved(
+        &self,
+        request: &RequestData,
+        crs: Option<(&crate::crs::Crs, bool)>,
+    ) -> WafVerdict {
         if self.mode == WafMode::Off {
             return WafVerdict::pass();
         }
@@ -1748,6 +1766,25 @@ impl WafEngine {
             stage2_started.elapsed().as_nanos() as u64,
         );
 
+        let with_crs = |verdict: WafVerdict| {
+            let Some((rules, enforce)) = crs else {
+                return verdict;
+            };
+            let body =
+                if request.headers.iter().any(|(name, _)| {
+                    name.eq_ignore_ascii_case("content-encoding")
+                }) {
+                    normalized.body_text.as_deref().map(str::as_bytes)
+                } else {
+                    request.body.as_deref()
+                };
+            rules.apply(
+                request,
+                body,
+                enforce && self.mode == WafMode::Block,
+                verdict,
+            )
+        };
         // ----- Final scoring -----
         breakdown.overall_class = self.scorer.classify(breakdown.block_total);
         let action = if let Some(a) = forced_action {
@@ -1776,7 +1813,7 @@ impl WafEngine {
             if let Some(note) = inspection_note.as_deref() {
                 verdict.details = note.to_string();
             }
-            return verdict;
+            return with_crs(verdict);
         }
 
         let reason = match breakdown.overall_class {
@@ -1794,7 +1831,7 @@ impl WafEngine {
         if let Some(note) = inspection_note.as_deref() {
             details.push(note.to_string());
         }
-        self.finalize_verdict(
+        with_crs(self.finalize_verdict(
             &mut breakdown,
             RuleHits {
                 matched: self.matched_from(&recs, &rule_recs),
@@ -1804,7 +1841,7 @@ impl WafEngine {
             Some(action),
             reason,
             &surfaces,
-        )
+        ))
     }
 
     /// Rule identifiers for every recorded hit, in first-seen order.
@@ -2060,7 +2097,7 @@ mod tests {
         let mut request = req("POST", "/login", "");
         request.body =
             Some(bytes::Bytes::from(b"username=1' OR '1'='1".to_vec()));
-        let verdict = engine.inspect_without_body(&request);
+        let verdict = engine.inspect_without_body(&request, None);
         assert_ne!(
             verdict.action,
             WafAction::Block,

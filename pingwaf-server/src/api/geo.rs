@@ -248,6 +248,18 @@ async fn update_geo(
             .map(|a| a.trim().to_uppercase())
             .filter(|a| !a.is_empty())
             .collect();
+        if normalised.len() > 4096
+            || normalised.iter().any(|v| {
+                let digits = v.strip_prefix("AS").unwrap_or(v);
+                !digits.bytes().all(|b| b.is_ascii_digit())
+                    || !matches!(digits.parse::<u32>(), Ok(1..))
+            })
+        {
+            return Err(ApiError::BadRequest(
+                "expected up to 4096 ASN numbers between 1 and 4294967295"
+                    .into(),
+            ));
+        }
         active.blocked_asns = Set(normalised);
     }
     if let Some(block_unknown) = payload.block_unknown {

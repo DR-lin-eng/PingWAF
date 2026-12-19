@@ -60,6 +60,7 @@ struct Inner {
     pending: HashMap<Uuid, VecDeque<ServerCommand>>,
     /// Counters of the last heartbeat on the live stream, one entry per agent.
     metrics: HashMap<Uuid, HeartbeatMetrics>,
+    asset_digests: HashMap<Uuid, HashMap<String, String>>,
     /// Why the data plane of an agent is not running the configuration it
     /// received, as of its last heartbeat. Absent when it applied in full.
     apply_errors: HashMap<Uuid, String>,
@@ -190,6 +191,7 @@ impl AgentRegistry {
         // empty and is filled by the opening heartbeat, which already carries
         // them.
         inner.metrics.remove(&agent_id);
+        inner.asset_digests.remove(&agent_id);
         inner.apply_errors.remove(&agent_id);
         let drained = inner.pending.remove(&agent_id).unwrap_or_default();
         if !drained.is_empty() {
@@ -214,6 +216,7 @@ impl AgentRegistry {
             Some(current) if current == generation => {
                 inner.connected.remove(agent_id);
                 inner.metrics.remove(agent_id);
+                inner.asset_digests.remove(agent_id);
                 inner.apply_errors.remove(agent_id);
                 tracing::debug!(%agent_id, "agent heartbeat stream closed");
             },
@@ -239,6 +242,7 @@ impl AgentRegistry {
         // the operator just disconnected must not keep reporting its last
         // heartbeat.
         inner.metrics.remove(agent_id);
+        inner.asset_digests.remove(agent_id);
         inner.apply_errors.remove(agent_id);
     }
 
@@ -256,6 +260,7 @@ impl AgentRegistry {
                 dropped += 1;
             }
             inner.metrics.remove(agent_id);
+            inner.asset_digests.remove(agent_id);
             inner.apply_errors.remove(agent_id);
             inner.config.remove(agent_id);
             inner.log_drops.remove(agent_id);
@@ -277,6 +282,61 @@ impl AgentRegistry {
         metrics: HeartbeatMetrics,
     ) {
         self.inner.write().await.metrics.insert(agent_id, metrics);
+    }
+
+    pub(crate) async fn record_assets(
+        &self,
+        agent_id: Uuid,
+        generation: u64,
+        digests: &HashMap<String, String>,
+    ) {
+        let mut inner = self.inner.write().await;
+        if !inner
+            .connected
+            .get(&agent_id)
+            .is_some_and(|c| c.generation == generation)
+        {
+            return;
+        }
+        let known = digests
+            .iter()
+            .filter(|(kind, value)| {
+                matches!(kind.as_str(), "asn" | "country" | "crs")
+                    && value.len() == 64
+                    && value.bytes().all(|c| c.is_ascii_hexdigit())
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        inner.asset_digests.insert(agent_id, known);
+    }
+
+    pub(crate) async fn coverage(
+        &self,
+        kind: &str,
+        hash: Option<&str>,
+        serving: Option<&[Uuid]>,
+    ) -> (usize, usize) {
+        let inner = self.inner.read().await;
+        let mut total = 0;
+        let mut synced = 0;
+        for id in inner
+            .connected
+            .keys()
+            .filter(|id| serving.is_none_or(|list| list.contains(id)))
+        {
+            total += 1;
+            if hash.is_some()
+                && inner
+                    .asset_digests
+                    .get(id)
+                    .and_then(|d| d.get(kind))
+                    .map(String::as_str)
+                    == hash
+            {
+                synced += 1;
+            }
+        }
+        (synced, total)
     }
 
     /// Last reported counters, one entry per agent that heartbeated on its
@@ -914,6 +974,27 @@ mod tests {
         assert!(!inner.config.contains_key(&agent));
         assert!(!inner.apply_errors.contains_key(&agent));
         assert!(!inner.pending.contains_key(&agent));
+    }
+
+    #[tokio::test]
+    async fn only_current_connections_count_toward_asset_coverage() {
+        let registry = AgentRegistry::new();
+        let agent = Uuid::new_v4();
+        let (sender, _rx) = mpsc::channel(1);
+        let (old, _) = registry.connect(agent, sender.clone()).await;
+        let (current, _) = registry.connect(agent, sender).await;
+        let digest = "aa".repeat(32);
+        let hashes = HashMap::from([("asn".to_string(), digest.clone())]);
+        registry.record_assets(agent, old, &hashes).await;
+        assert_eq!(registry.coverage("asn", Some(&digest), None).await, (0, 1));
+        registry.record_assets(agent, current, &hashes).await;
+        assert_eq!(
+            registry.coverage("asn", Some(&digest), Some(&[])).await,
+            (0, 0)
+        );
+        assert_eq!(registry.coverage("asn", Some(&digest), None).await, (1, 1));
+        registry.disconnect(&agent, current).await;
+        assert_eq!(registry.coverage("asn", Some(&digest), None).await, (0, 0));
     }
 
     fn counters(cpu_percent: f64, rps: u64) -> HeartbeatMetrics {

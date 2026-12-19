@@ -4,6 +4,7 @@ use axum::extract::{Path, State};
 use axum::routing::get;
 use axum::Json;
 use axum::Router;
+use pingwaf_proto::control_plane::AutomationException;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -36,6 +37,8 @@ pub struct UpdateBotRequest {
     pub tls_fingerprint: Option<bool>,
     #[serde(default)]
     pub behavioral_analysis: Option<bool>,
+    pub automation_exceptions: Option<serde_json::Value>,
+    pub blocked_tls_fingerprints: Option<Vec<String>>,
     #[serde(default)]
     pub action: Option<String>,
     #[serde(default)]
@@ -52,10 +55,22 @@ pub struct UpdateBotRequest {
 
 /// Routes contributed to `/api/v1`.
 pub fn routes() -> Router<AppState> {
-    Router::new().route(
-        "/sites/{site_id}/bot-protection",
-        get(get_bot).put(update_bot),
-    )
+    Router::new()
+        .route(
+            "/sites/{site_id}/bot-protection",
+            get(get_bot).put(update_bot),
+        )
+        .route("/sites/{site_id}/bot-protection/tls-samples", get(samples))
+}
+
+async fn samples(
+    State(state): State<AppState>,
+    current: AuthUser,
+    Path(site_id): Path<String>,
+) -> Result<Json<Vec<String>>, ApiError> {
+    let id = parse_uuid(&site_id, "site id")?;
+    load_site_read(&state.db, id, &current).await?;
+    Ok(Json(state.cache_status.tls_samples(id).await))
 }
 
 /// `GET /api/v1/sites/{site_id}/bot-protection`
@@ -99,6 +114,27 @@ async fn update_bot(
     if let Some(behavioral) = payload.behavioral_analysis {
         active.behavioral_analysis = Set(behavioral);
     }
+    if let Some(exceptions) = payload.automation_exceptions {
+        let validated = validated_exceptions(exceptions)?;
+        active.automation_exceptions = Set(serde_json::json!(validated));
+    }
+    if let Some(mut fingerprints) = payload.blocked_tls_fingerprints {
+        if fingerprints.len() > 256
+            || fingerprints.iter().any(|f| {
+                f.len() != 64 || !f.bytes().all(|c| c.is_ascii_hexdigit())
+            })
+        {
+            return Err(ApiError::BadRequest(
+                "expected up to 256 SHA-256 TLS fingerprints".into(),
+            ));
+        }
+        for value in &mut fingerprints {
+            value.make_ascii_lowercase();
+        }
+        fingerprints.sort_unstable();
+        fingerprints.dedup();
+        active.blocked_tls_fingerprints = Set(fingerprints);
+    }
     if let Some(action) = payload.action {
         if !is_valid_action(&action) {
             return Err(ApiError::BadRequest(format!(
@@ -108,9 +144,15 @@ async fn update_bot(
         active.action = Set(action);
     }
     if let Some(whitelist) = payload.known_bots_whitelist {
-        if !whitelist.is_array() {
+        if !whitelist.as_array().is_some_and(|items| {
+            items.len() <= 256
+                && items.iter().all(|v| {
+                    v.as_str()
+                        .is_some_and(|s| !s.trim().is_empty() && s.len() <= 256)
+                })
+        }) {
             return Err(ApiError::BadRequest(
-                "known_bots_whitelist must be a JSON array".to_string(),
+                "known_bots_whitelist must contain up to 256 non-empty strings (max 256 bytes each)".to_string(),
             ));
         }
         active.known_bots_whitelist = Set(whitelist);
@@ -192,7 +234,9 @@ async fn find_or_create(
         site_id: Set(site_id),
         enabled: Set(false),
         ua_analysis: Set(true),
-        js_detection: Set(true),
+        js_detection: Set(false),
+        automation_exceptions: Set(serde_json::json!([])),
+        blocked_tls_fingerprints: Set(Vec::new()),
         tls_fingerprint: Set(false),
         behavioral_analysis: Set(false),
         action: Set("challenge".to_string()),
@@ -206,4 +250,87 @@ async fn find_or_create(
     .await?;
 
     Ok(model)
+}
+/// Node reporting exemptions are deliberately narrower than access rules.
+/// Never trust a claimed UA/header, a wildcard, or a path prefix.
+pub(crate) fn validated_exceptions(
+    value: serde_json::Value,
+) -> Result<Vec<AutomationException>, ApiError> {
+    use std::net::IpAddr;
+    let mut rules: Vec<AutomationException> = serde_json::from_value(value)
+        .map_err(|_| {
+            ApiError::BadRequest("invalid automation_exceptions".into())
+        })?;
+    if rules.len() > 64 {
+        return Err(ApiError::BadRequest(
+            "at most 64 automation exceptions".into(),
+        ));
+    }
+    for rule in &mut rules {
+        let net = rule
+            .cidr
+            .trim()
+            .parse::<ipnet::IpNet>()
+            .or_else(|_| {
+                rule.cidr.trim().parse::<IpAddr>().map(ipnet::IpNet::from)
+            })
+            .map_err(|_| {
+                ApiError::BadRequest(
+                    "expected an IPv4/IPv6 address or CIDR".into(),
+                )
+            })?;
+        if net.prefix_len() == 0
+            || matches!(net.addr(), IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some() && net.prefix_len() <= 96)
+        {
+            return Err(ApiError::BadRequest(
+                "automation cannot trust every address".into(),
+            ));
+        }
+        rule.cidr = net.trunc().to_string();
+        let path = &rule.path;
+        if !matches!(
+            rule.method.as_str(),
+            "GET" | "POST" | "PUT" | "PATCH" | "HEAD"
+        ) || path.len() > 512
+            || !path.starts_with('/')
+            || path.contains("//")
+            || path.split('/').any(|part| matches!(part, ".." | "."))
+            || !path
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/._-~".contains(&b))
+        {
+            return Err(ApiError::BadRequest("automation requires GET/HEAD/POST/PUT/PATCH and an exact, unencoded path".into()));
+        }
+    }
+    Ok(rules)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn node_exceptions_are_narrow_and_canonical() {
+        let parse = |ip: &str, path: &str| {
+            validated_exceptions(serde_json::json!([{
+                "cidr": ip, "path": path, "method":"POST", "skip_cc": false
+            }]))
+        };
+        assert_eq!(
+            parse("2001:db8::1", "/agent/report").unwrap()[0].cidr,
+            "2001:db8::1/128"
+        );
+        for ip in ["invalid", "0.0.0.0/0", "::/0", "::ffff:0.0.0.0/96"] {
+            assert!(parse(ip, "/report").is_err());
+        }
+        for path in [
+            "/a/../report",
+            "/report?x",
+            "/report*",
+            "/%2e",
+            "//agent",
+            "agent",
+        ] {
+            assert!(parse("192.0.2.4", path).is_err());
+        }
+    }
 }

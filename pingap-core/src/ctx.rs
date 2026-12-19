@@ -123,6 +123,8 @@ pub struct TlsKxInfo {
     /// `negotiated` when read from the handshake; `configured` when the
     /// backend could not expose it.
     pub source: &'static str,
+    /// SHA-256 of the client's ordered cipher IDs without GREASE and SCSV.
+    pub client_hello: Option<[u8; 32]>,
 }
 
 /// Information about a single client connection.
@@ -148,6 +150,8 @@ pub struct ConnectionInfo {
     pub tls_version: Option<Cow<'static, str>>,
     /// The TLS cipher used for the connection, if any.
     pub tls_cipher: Option<Cow<'static, str>>,
+    /// Offered ciphers, as observed on this connection (never from a header).
+    pub tls_client_hello: Option<[u8; 32]>,
     /// The TLS 1.3 key-exchange group the handshake negotiated, if known.
     pub tls_kx_group: Option<Cow<'static, str>>,
     /// Whether the negotiated group is a hybrid post-quantum one.
@@ -592,6 +596,8 @@ pub struct DigestDetail {
     pub tls_version: Option<Cow<'static, str>>,
     /// TLS cipher suite in use if using HTTPS
     pub tls_cipher: Option<Cow<'static, str>>,
+    /// Offered ciphers, as observed on this connection (never from a header).
+    pub tls_client_hello: Option<[u8; 32]>,
     /// TLS 1.3 key-exchange group, when the backend exposed it.
     pub tls_kx_group: Option<Cow<'static, str>>,
     /// Whether the negotiated group is a hybrid post-quantum one.
@@ -657,11 +663,20 @@ pub fn get_digest_detail(digest: &Digest) -> DigestDetail {
         // Clone the Cow: Borrowed(&'static str) is allocation-free.
         tls_version: Some(ssl_digest.version.clone()),
         tls_cipher: Some(ssl_digest.cipher.clone()),
+        tls_client_hello: ssl_digest
+            .extension
+            .get::<TlsKxInfo>()
+            .and_then(|info| info.client_hello),
         tls_kx_group: ssl_digest
             .extension
             .get::<TlsKxInfo>()
+            .filter(|info| !info.group.is_empty())
             .map(|info| Cow::Owned(info.group.clone())),
-        tls_pq: ssl_digest.extension.get::<TlsKxInfo>().map(|info| info.pq),
+        tls_pq: ssl_digest
+            .extension
+            .get::<TlsKxInfo>()
+            .filter(|info| !info.group.is_empty())
+            .map(|info| info.pq),
         tls_peer_organization: ssl_digest.organization.clone(),
         tls_peer_serial: ssl_digest.serial_number.clone(),
         tls_peer_cert_digest: (!ssl_digest.cert_digest.is_empty())

@@ -619,10 +619,13 @@ impl ControlPlaneClient {
             self.run_cert_event_shipper(channel.clone(), &agent_id);
         let metric_shipper_fut =
             self.run_metric_shipper(channel.clone(), &agent_id);
+        let assets =
+            self.sync_assets(channel.clone(), &reg_response.agent_token);
         let publisher_fut = self.run_certificate_publisher(channel, &agent_id);
 
         // Wait for either to complete (usually means disconnection)
         tokio::select! {
+            _ = assets => {},
             result = heartbeat_fut => {
                 if let Err(e) = result {
                     error!(error = %e, "Heartbeat stream ended");
@@ -659,6 +662,133 @@ impl ControlPlaneClient {
         }
 
         Ok(())
+    }
+
+    /// Old control planes return UNIMPLEMENTED. That must not disrupt
+    /// heartbeats or the cached configuration.
+    async fn sync_assets(&self, channel: Channel, token: &str) {
+        let mut client = Self::new_proto_client(channel);
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval
+            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let sites = self.rule_cache.all_sites();
+            let wants_crs = sites.sites.values().any(|s| {
+                s.waf_config.as_ref().is_some_and(|w| {
+                    matches!(w.crs_mode.as_str(), "block" | "monitor")
+                })
+            });
+            if sites.sites.is_empty() {
+                continue;
+            }
+            // A cold start on a large fleet must not trigger a query
+            // storm. Addresses, paths and log bodies never leave the server.
+            let cold: Vec<_> = sites
+                .sites
+                .iter()
+                .filter(|(_, s)| {
+                    s.challenge_config
+                        .as_ref()
+                        .is_some_and(|c| c.enabled && c.adaptive_cc.is_some())
+                })
+                .filter_map(|(id, _)| {
+                    let meter = self.rule_cache.adaptive_meter(id);
+                    meter.claim_bootstrap().then(|| (id.to_string(), meter))
+                })
+                .take(4)
+                .collect();
+            drop(sites);
+            for (site_id, meter) in cold {
+                let request = proto::CcBaselineRequest {
+                    agent_token: token.to_owned(),
+                    site_id,
+                };
+                if let Ok(Ok(reply)) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    client.get_cc_baseline(request),
+                )
+                .await
+                {
+                    meter.seed(reply.into_inner());
+                }
+            }
+            for kind in crate::cache::assets::KINDS {
+                if kind == "crs" && !wants_crs {
+                    continue;
+                }
+                let result = tokio::time::timeout(
+                    Duration::from_secs(120),
+                    self.sync_asset(&mut client, token, kind),
+                )
+                .await;
+                match result {
+                    Ok(Ok(())) => {},
+                    Ok(Err(e))
+                        if e.downcast_ref::<tonic::Status>().is_some_and(
+                            |s| s.code() == tonic::Code::Unimplemented,
+                        ) =>
+                    {
+                        std::future::pending::<()>().await;
+                    },
+                    Ok(Err(error)) => {
+                        warn!(kind, %error, "asset refresh failed, retaining last good version")
+                    },
+                    Err(_) => warn!(kind, "asset refresh timed out"),
+                }
+            }
+        }
+    }
+
+    async fn sync_asset(
+        &self,
+        client: &mut ProtoClient<Channel>,
+        token: &str,
+        kind: &'static str,
+    ) -> anyhow::Result<()> {
+        let request = proto::AssetRequest {
+            agent_token: token.to_string(),
+            kind: kind.to_string(),
+            current_sha256: self.rule_cache.assets.hash(kind),
+        };
+        let mut stream = client.sync_asset(request).await?.into_inner();
+        let mut bytes = Vec::new();
+        let mut hash = String::new();
+        let mut clear = false;
+        while let Some(chunk) = stream.message().await? {
+            anyhow::ensure!(!clear, "unexpected trailing frame");
+            if chunk.clear {
+                anyhow::ensure!(
+                    bytes.is_empty()
+                        && chunk.data.is_empty()
+                        && chunk.sha256.is_empty(),
+                    "mixed withdrawal"
+                );
+                clear = true;
+                continue;
+            }
+            anyhow::ensure!(
+                chunk.sha256.len() == 64
+                    && (hash.is_empty() || hash == chunk.sha256),
+                "inconsistent digest"
+            );
+            anyhow::ensure!(
+                !chunk.data.is_empty()
+                    && bytes.len().saturating_add(chunk.data.len())
+                        <= crate::cache::assets::max_bytes(kind),
+                "invalid asset length"
+            );
+            hash = chunk.sha256;
+            bytes.extend_from_slice(&chunk.data);
+        }
+        if !clear && bytes.is_empty() {
+            return Ok(());
+        }
+        let cache = Arc::clone(&self.rule_cache);
+        tokio::task::spawn_blocking(move || {
+            cache.install_asset(kind, &hash, bytes, true)
+        })
+        .await?
     }
 
     /// Publishes locally issued ACME certificates to the control plane.
@@ -918,6 +1048,8 @@ impl ControlPlaneClient {
 
         let sender_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(heartbeat_interval);
+            let mut last_baseline = std::time::Instant::now();
+            let mut cursor: Option<(String, String)> = None;
             interval.set_missed_tick_behavior(
                 tokio::time::MissedTickBehavior::Delay,
             );
@@ -929,23 +1061,50 @@ impl ControlPlaneClient {
                     break;
                 }
 
+                if last_baseline.elapsed() >= Duration::from_secs(300) {
+                    last_baseline = std::time::Instant::now();
+                    let cache = Arc::clone(&rule_cache);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        cache.save_baselines()
+                    })
+                    .await;
+                }
                 let system_metrics = metrics.collect();
                 let addresses = probe.addresses();
                 // A big block list must not push the heartbeat past tonic's
                 // frame limit: the first frame would fail on every reconnect
                 // and the control-plane link would never recover. Ship a
-                // deterministic prefix and say it is partial, so the server
+                // rotating page and say it is partial, so the server
                 // keeps the rows it did not see.
                 // Page directly from the cache: only the bounded prefix is
                 // cloned, never the whole map (see `blocked_ips_page`).
-                let (blocked_ip_entries, blocked_ips_truncated) =
-                    rule_cache.blocked_ips_page(MAX_HEARTBEAT_BLOCKED_IPS);
+                let (blocked_ip_entries, blocked_ips_truncated) = rule_cache
+                    .blocked_ips_after(
+                        MAX_HEARTBEAT_BLOCKED_IPS,
+                        cursor
+                            .as_ref()
+                            .map(|(s, ip)| (s.as_str(), ip.as_str())),
+                    );
+                cursor = blocked_ip_entries
+                    .last()
+                    .filter(|_| {
+                        blocked_ips_truncated
+                            && blocked_ip_entries.len()
+                                == MAX_HEARTBEAT_BLOCKED_IPS
+                    })
+                    .map(|e| (e.site_id.clone(), e.ip.clone()));
                 let blocked_ips: Vec<proto::BlockedIp> = blocked_ip_entries
                     .iter()
                     .map(to_proto_blocked_ip)
                     .collect();
                 let config_apply_error = rule_cache.config_apply_error();
                 let hb = proto::AgentHeartbeat {
+                    asset_digests: crate::cache::assets::KINDS
+                        .into_iter()
+                        .map(|kind| {
+                            (kind.to_string(), rule_cache.assets.hash(kind))
+                        })
+                        .collect(),
                     agent_id: agent_id.clone(),
                     agent_token: agent_token.clone(),
                     timestamp: Some(prost_types::Timestamp {
@@ -1295,6 +1454,9 @@ impl ControlPlaneClient {
                     match entry {
                         Some(log_entry) => {
                             backlog.push(self.dequeue(agent_id, log_entry));
+                            // One select wakeup per burst, with a bounded turn
+                            // so the flush timer and shutdown still get polled.
+                            self.drain_ready_logs(agent_id, receiver, backlog, batch_cap);
                             // Flush when the batch is full - unless the last
                             // attempt failed, which waits for the next tick
                             // rather than retrying on every entry.
@@ -1346,6 +1508,21 @@ impl ControlPlaneClient {
         }
 
         Ok(())
+    }
+
+    fn drain_ready_logs(
+        &self,
+        agent_id: &str,
+        receiver: &mut mpsc::Receiver<LogEntry>,
+        backlog: &mut LogBacklog,
+        batch_cap: usize,
+    ) {
+        for _ in 0..batch_cap.saturating_sub(backlog.len()).min(127) {
+            let Ok(entry) = receiver.try_recv() else {
+                break;
+            };
+            backlog.push(self.dequeue(agent_id, entry));
+        }
     }
 
     /// Converts an entry taken off the queue for the batch, returning its
@@ -2743,6 +2920,33 @@ mod tests {
                 "{code:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn burst_drain_respects_order_capacity_and_body_budget() {
+        let client = test_client(100, 1000);
+        for index in 0..300 {
+            client.send_log(LogEntry {
+                request_id: index.to_string(),
+                ..log_entry_with_bodies(6, 4)
+            });
+        }
+        let mut state = client.log_state.lock().await;
+        let LogShipState { receiver, backlog } = &mut *state;
+        client.drain_ready_logs("node", receiver, backlog, 100);
+        assert_eq!(backlog.len(), 100);
+        assert_eq!(backlog.entries[99].request_id, "99");
+        assert_eq!(client.queued_bodies.held(), 2000);
+        client.drain_ready_logs("node", receiver, backlog, 100);
+        assert_eq!(backlog.len(), 100);
+        client.drain_ready_logs("node", receiver, backlog, 500);
+        assert_eq!(backlog.len(), 227);
+        assert_eq!(client.queued_bodies.held(), 730);
+        client.drain_ready_logs("node", receiver, backlog, 500);
+        assert_eq!(backlog.len(), 300);
+        assert_eq!(backlog.entries[299].request_id, "299");
+        assert_eq!(client.queued_bodies.held(), 0);
+        assert_eq!(client.metrics.logs_dropped_total(), 0);
     }
 
     /// A full queue used to be counted in a warning only the agent's own log

@@ -139,6 +139,7 @@ static LAST_METRIC_SWEEP: AtomicI64 = AtomicI64::new(0);
 static LAST_CERT_SWEEP: AtomicI64 = AtomicI64::new(0);
 
 /// The gRPC control plane service.
+#[derive(Clone)]
 pub struct ControlPlaneService {
     /// `pub(crate)` so the visitor-auth RPCs in `grpc/visitor_auth.rs` can
     /// reach the same connection; everything else stays private to this file.
@@ -658,7 +659,7 @@ impl ControlPlaneTrait for ControlPlaneService {
         // Heartbeat writes certificate state and cache/block counters: an
         // entry stamped with a site this agent does not serve must be dropped
         // (2026-11-13 audit, server-grpc-control-03).
-        let visible: Vec<Uuid> = self
+        let mut visible: Vec<Uuid> = self
             .visible_sites(&row)
             .await?
             .iter()
@@ -678,10 +679,14 @@ impl ControlPlaneTrait for ControlPlaneService {
         let db = self.db.clone();
         let registry = self.agents.clone();
         let cache_status = self.cache_status.clone();
+        let service = self.clone();
         // The opening message already carries metrics; recording it means a
         // freshly connected edge shows up before its second heartbeat.
         cache_status
             .record_heartbeat(agent_id, &first.site_statuses)
+            .await;
+        registry
+            .record_assets(agent_id, generation, &first.asset_digests)
             .await;
         registry
             .record_heartbeat(agent_id, heartbeat_metrics(&first))
@@ -702,6 +707,8 @@ impl ControlPlaneTrait for ControlPlaneService {
             .await;
             record_upstream_health(&db, agent_id, &first.upstream_health).await;
             persist_tunnel_state(&db, agent_id, &first).await;
+            let mut scope_hash = first.config_hash.clone();
+            let mut scope_check = Instant::now();
             while let Some(mut message) = match inbound.message().await {
                 Ok(Some(message)) => Some(message),
                 Ok(None) => None,
@@ -710,6 +717,25 @@ impl ControlPlaneTrait for ControlPlaneService {
                     None
                 },
             } {
+                // New sites can be attached to a live stream. An old
+                // snapshot silently discarded their bans and load reports.
+                // Keep the authenticated identity fixed across refreshes.
+                if scope_hash != message.config_hash
+                    || scope_check.elapsed() >= SITE_VISIBILITY_REFRESH
+                {
+                    let Ok(agent) = service.authorize(&first.agent_token).await
+                    else {
+                        break;
+                    };
+                    let Ok(ids) =
+                        crate::grpc::agent_visible_site_ids(&db, &agent).await
+                    else {
+                        break;
+                    };
+                    visible = ids;
+                    scope_hash.clone_from(&message.config_hash);
+                    scope_check = Instant::now();
+                }
                 filter_heartbeat_sites(&mut message, &visible);
                 cache_status
                     .record_heartbeat(agent_id, &message.site_statuses)
@@ -717,6 +743,9 @@ impl ControlPlaneTrait for ControlPlaneService {
                 // Retained before the (awaited, database-bound) persist so the
                 // node view reflects this heartbeat even if the row update is
                 // slow or fails.
+                registry
+                    .record_assets(agent_id, generation, &message.asset_digests)
+                    .await;
                 registry
                     .record_heartbeat(agent_id, heartbeat_metrics(&message))
                     .await;
@@ -1033,6 +1062,74 @@ impl ControlPlaneTrait for ControlPlaneService {
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
+    async fn get_cc_baseline(
+        &self,
+        request: Request<pingwaf_proto::CcBaselineRequest>,
+    ) -> Result<Response<pingwaf_proto::CcBaselineReply>, Status> {
+        let request = request.into_inner();
+        let row = self.authorize(&request.agent_token).await?;
+        let id = Uuid::parse_str(&request.site_id)
+            .map_err(|_| Status::invalid_argument("invalid site id"))?;
+        if !self.visible_sites(&row).await?.iter().any(|s| s.id == id) {
+            return Err(Status::permission_denied("site not assigned"));
+        }
+        let baseline =
+            crate::api::challenge::historical_baseline(&self.db, id, row.id)
+                .await
+                .map_err(db_status)?;
+        Ok(Response::new(baseline))
+    }
+
+    type SyncAssetStream = BoxedStream<pingwaf_proto::AssetChunk>;
+
+    async fn sync_asset(
+        &self,
+        request: Request<pingwaf_proto::AssetRequest>,
+    ) -> Result<Response<Self::SyncAssetStream>, Status> {
+        use crate::asn::Kind;
+        use pingwaf_proto::AssetChunk;
+        let request = request.into_inner();
+        let row = self.authorize(&request.agent_token).await?;
+        if self.visible_sites(&row).await?.is_empty() {
+            return Err(Status::permission_denied("no site assigned"));
+        }
+        let (asset, clear) = match request.kind.as_str() {
+            "asn" => (Kind::Asn.asset(), Kind::Asn.withdrawn()),
+            "country" => (Kind::Country.asset(), Kind::Country.withdrawn()),
+            "crs" => (crate::assets::crs().map(|a| a.file.clone()), false),
+            _ => return Err(Status::invalid_argument("unknown asset kind")),
+        };
+        let (sender, receiver) = mpsc::channel(2);
+        tokio::spawn(async move {
+            if let Some(asset) = asset {
+                if asset.sha256 == request.current_sha256 {
+                    return;
+                }
+                for data in asset.bytes.chunks(256 * 1024) {
+                    if sender
+                        .send(Ok(AssetChunk {
+                            sha256: asset.sha256.clone(),
+                            data: data.to_vec(),
+                            clear: false,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            } else if clear && !request.current_sha256.is_empty() {
+                let _ = sender
+                    .send(Ok(AssetChunk {
+                        clear: true,
+                        ..Default::default()
+                    }))
+                    .await;
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+    }
+
     type SyncRulesStream = BoxedStream<RuleBundle>;
 
     async fn sync_rules(
@@ -1138,6 +1235,7 @@ impl ControlPlaneTrait for ControlPlaneService {
         // must be re-verified on the metadata once per refresh window.
         let agent_token = Self::metadata_token(&request);
         let authenticated_id = agent.id;
+        let agent_stamp = authenticated_id.to_string();
         // The sites this agent serves, snapshot at connect and refreshed
         // every [`SITE_VISIBILITY_REFRESH`] inside the loop below (D10 +
         // DR32-08): a revoked key or an unbound site must stop the flow even
@@ -1156,10 +1254,13 @@ impl ControlPlaneTrait for ControlPlaneService {
 
         let mut received: u64 = 0;
         let mut dropped: u64 = 0;
+        // Most streams contain one normal agent batch of 100 entries.
+        // Reserve one insert, even if the server allows much larger batches.
+        let reserve = batch_size.min(LOG_INSERT_CHUNK);
         let mut access_batch: Vec<access_log::ActiveModel> =
-            Vec::with_capacity(batch_size);
+            Vec::with_capacity(reserve);
         let mut event_batch: Vec<security_event::ActiveModel> =
-            Vec::with_capacity(batch_size);
+            Vec::with_capacity(reserve);
         let mut batch_bytes: usize = 0;
 
         loop {
@@ -1219,9 +1320,7 @@ impl ControlPlaneTrait for ControlPlaneService {
                     },
                 }
             }
-            if !message.agent_id.is_empty()
-                && message.agent_id != authenticated_id.to_string()
-            {
+            if !message.agent_id.is_empty() && message.agent_id != agent_stamp {
                 // A foreign stamp is dropped rather than persisted under the
                 // authenticated identity; the rest of the batch continues.
                 tracing::warn!(
@@ -2885,13 +2984,37 @@ async fn check_agent_resources(agent_id: Uuid, sample: &HostSample) {
     }
 }
 
+/// Only publish the time when a sweep actually starts. Updating the
+/// timestamp on *every* heartbeat postpones cleanup indefinitely.
+fn claim_hour(last: &AtomicI64, now: i64) -> bool {
+    let previous = last.load(Ordering::Relaxed);
+    (previous == 0 || now.saturating_sub(previous) >= 3600 || previous > now)
+        && last
+            .compare_exchange(
+                previous,
+                now,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+}
+
+#[cfg(test)]
+#[test]
+fn continuous_heartbeats_do_not_starve_retention() {
+    let last = AtomicI64::new(0);
+    assert!(claim_hour(&last, 100));
+    for second in 101..3700 {
+        assert!(!claim_hour(&last, second));
+    }
+    assert!(claim_hour(&last, 3700));
+    assert!(!claim_hour(&last, 3700));
+}
+
 /// Ages out samples past the retention window, at most once an hour.
 async fn sweep_host_samples(db: &DatabaseConnection) {
     let now = Utc::now();
-    let previous = LAST_SAMPLE_SWEEP.swap(now.timestamp(), Ordering::Relaxed);
-    let swept_recently = DateTime::from_timestamp(previous, 0)
-        .is_some_and(|at| at > now - chrono::Duration::hours(1));
-    if swept_recently {
+    if !claim_hour(&LAST_SAMPLE_SWEEP, now.timestamp()) {
         return;
     }
 
@@ -2932,6 +3055,9 @@ async fn persist_blocked_ips(
     // Empty is the common steady state. It means "no blocks": clear the
     // mirror with one DELETE instead of reading every row and then deleting
     // the stale set on every heartbeat.
+    if blocked_ips.is_empty() && truncated {
+        return;
+    }
     if blocked_ips.is_empty() {
         if let Err(err) = agent_blocked_ip::Entity::delete_many()
             .filter(agent_blocked_ip::Column::AgentId.eq(agent_id))
@@ -2974,37 +3100,50 @@ async fn persist_blocked_ips(
         });
     }
 
-    let existing = match agent_blocked_ip::Entity::find()
-        .filter(agent_blocked_ip::Column::AgentId.eq(agent_id))
-        .all(db)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(err) => {
-            tracing::warn!(%agent_id, error = %err, "could not load blocked IPs");
-            return;
-        },
-    };
-
-    // A truncated report is a bounded prefix, not the agent's full set:
-    // deleting the rows it did not mention would revoke blocks the edge is
-    // still enforcing. Only a complete report reconciles deletions.
-    let stale: Vec<i64> = if truncated {
-        Vec::new()
-    } else {
-        existing
-            .iter()
-            .filter(|row| !reported.contains(&(row.site_id, row.ip.clone())))
-            .map(|row| row.id)
-            .collect()
-    };
-    if !stale.is_empty() {
-        if let Err(err) = agent_blocked_ip::Entity::delete_many()
-            .filter(agent_blocked_ip::Column::Id.is_in(stale))
+    // A truncated report covers one rotating page. A single delete of
+    // expired rows avoids loading an entire six-figure mirror on each tick.
+    if truncated {
+        if let Err(error) = agent_blocked_ip::Entity::delete_many()
+            .filter(agent_blocked_ip::Column::AgentId.eq(agent_id))
+            .filter(agent_blocked_ip::Column::ExpiresAt.lte(now))
             .exec(db)
             .await
         {
-            tracing::warn!(%agent_id, error = %err, "could not prune blocked IPs");
+            tracing::warn!(%agent_id,%error,"could not expire blocked IPs");
+        }
+    } else {
+        let existing = match agent_blocked_ip::Entity::find()
+            .filter(agent_blocked_ip::Column::AgentId.eq(agent_id))
+            .select_only()
+            .column(agent_blocked_ip::Column::Id)
+            .column(agent_blocked_ip::Column::SiteId)
+            .column(agent_blocked_ip::Column::Ip)
+            .into_tuple::<(i64, Uuid, String)>()
+            .all(db)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%agent_id,%error,"could not load blocked IPs");
+                return;
+            },
+        };
+        let stale: Vec<_> = existing
+            .into_iter()
+            .filter_map(|(id, site, ip)| {
+                (!reported.contains(&(site, ip))).then_some(id)
+            })
+            .collect();
+        for chunk in stale.chunks(4096) {
+            if let Err(error) = agent_blocked_ip::Entity::delete_many()
+                .filter(
+                    agent_blocked_ip::Column::Id.is_in(chunk.iter().copied()),
+                )
+                .exec(db)
+                .await
+            {
+                tracing::warn!(%agent_id,%error,"could not prune blocked IPs");
+            }
         }
     }
 
@@ -3078,10 +3217,7 @@ async fn flush_metrics(
 /// Ages out metric points past the retention window, at most once an hour.
 async fn sweep_agent_metrics(db: &DatabaseConnection, retention_days: i64) {
     let now = Utc::now();
-    let previous = LAST_METRIC_SWEEP.swap(now.timestamp(), Ordering::Relaxed);
-    let swept_recently = DateTime::from_timestamp(previous, 0)
-        .is_some_and(|at| at > now - chrono::Duration::hours(1));
-    if swept_recently {
+    if !claim_hour(&LAST_METRIC_SWEEP, now.timestamp()) {
         return;
     }
 
@@ -3113,10 +3249,7 @@ async fn sweep_offline_agents(
     registry: &AgentRegistry,
 ) {
     let now = Utc::now();
-    let previous = LAST_AGENT_SWEEP.swap(now.timestamp(), Ordering::Relaxed);
-    let swept_recently = DateTime::from_timestamp(previous, 0)
-        .is_some_and(|at| at > now - chrono::Duration::hours(1));
-    if swept_recently {
+    if !claim_hour(&LAST_AGENT_SWEEP, now.timestamp()) {
         return;
     }
 
@@ -3256,9 +3389,10 @@ const LOG_BATCH_BYTES: usize = 4 * 1024 * 1024;
 /// multiply the ingest load by the batch size.
 const SITE_VISIBILITY_REFRESH: std::time::Duration =
     std::time::Duration::from_secs(60);
-/// `insert_many` builds one SQL statement per call; cap the row count so a
-/// large batch does not produce an oversized parameter buffer.
-const LOG_INSERT_CHUNK: usize = 64;
+/// One statement fits the normal 100-entry shipper batch. Even 128 access
+/// rows use fewer than 5,000 parameters. The independent byte limit still
+/// bounds batches that carry large payloads.
+const LOG_INSERT_CHUNK: usize = 128;
 
 /// Rough wire size of one entry. Exact serialization is not needed: this only
 /// decides when to flush, and over-counting is safer than under-counting.
@@ -3289,50 +3423,41 @@ fn estimate_log_entry_bytes(entry: &LogEntry) -> usize {
         + tags
 }
 
-/// Inserts access rows in bounded chunks, moving each chunk out of the Vec.
+/// Consume the rows in order, moving each exactly once. Splitting off
+/// the remaining tail on each pass was quadratic for large batches. Neither
+/// log table needs a RETURNING round trip for generated primary keys.
 async fn insert_access_chunks(
     db: &DatabaseConnection,
-    mut rows: Vec<access_log::ActiveModel>,
+    rows: Vec<access_log::ActiveModel>,
 ) -> Result<(), Status> {
-    while rows.len() > LOG_INSERT_CHUNK {
-        let tail = rows.split_off(LOG_INSERT_CHUNK);
-        if let Err(err) = access_log::Entity::insert_many(rows).exec(db).await {
-            tracing::error!(error = %err, "failed to persist access logs");
-            return Err(db_status(err));
-        }
-        rows = tail;
-    }
-    if !rows.is_empty() {
-        if let Err(err) = access_log::Entity::insert_many(rows).exec(db).await {
-            tracing::error!(error = %err, "failed to persist access logs");
-            return Err(db_status(err));
-        }
+    let mut rows = rows.into_iter();
+    while !rows.as_slice().is_empty() {
+        access_log::Entity::insert_many(rows.by_ref().take(LOG_INSERT_CHUNK))
+            .exec_without_returning(db)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "failed to persist access logs");
+                db_status(err)
+            })?;
     }
     Ok(())
 }
 
-/// Inserts security-event rows in the same bounded chunks as access logs.
 async fn insert_event_chunks(
     db: &DatabaseConnection,
-    mut rows: Vec<security_event::ActiveModel>,
+    rows: Vec<security_event::ActiveModel>,
 ) -> Result<(), Status> {
-    while rows.len() > LOG_INSERT_CHUNK {
-        let tail = rows.split_off(LOG_INSERT_CHUNK);
-        if let Err(err) =
-            security_event::Entity::insert_many(rows).exec(db).await
-        {
+    let mut rows = rows.into_iter();
+    while !rows.as_slice().is_empty() {
+        security_event::Entity::insert_many(
+            rows.by_ref().take(LOG_INSERT_CHUNK),
+        )
+        .exec_without_returning(db)
+        .await
+        .map_err(|err| {
             tracing::error!(error = %err, "failed to persist security events");
-            return Err(db_status(err));
-        }
-        rows = tail;
-    }
-    if !rows.is_empty() {
-        if let Err(err) =
-            security_event::Entity::insert_many(rows).exec(db).await
-        {
-            tracing::error!(error = %err, "failed to persist security events");
-            return Err(db_status(err));
-        }
+            db_status(err)
+        })?;
     }
     Ok(())
 }
@@ -4142,26 +4267,23 @@ fn parse_optional_uuid(raw: &str) -> Option<Uuid> {
 
 /// Blank protocol strings become SQL NULLs.
 fn optional(value: &str) -> Option<String> {
-    let value = strip_nul(value);
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    truncate(value, usize::MAX)
 }
 
-/// Same as [`optional`] but bounded by a column width.
+/// Allocate just the final string on the normal, already-sanitized path.
+/// Other RPCs also use this helper, so keep NUL removal for untrusted input.
 fn truncate(value: &str, max: usize) -> Option<String> {
-    let value = strip_nul(value);
-    let trimmed = value.trim();
+    let cleaned;
+    let trimmed = if value.as_bytes().contains(&0) {
+        cleaned = strip_nul(value);
+        cleaned.trim()
+    } else {
+        value.trim()
+    };
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.len() <= max {
-        return Some(trimmed.to_string());
-    }
-    let mut end = max;
+    let mut end = trimmed.len().min(max);
     while end > 0 && !trimmed.is_char_boundary(end) {
         end -= 1;
     }
@@ -4883,6 +5005,15 @@ mod tests {
             row.upstream_status,
             sea_orm::ActiveValue::Set(None)
         ));
+    }
+
+    #[test]
+    fn log_fields_keep_trimming_nul_removal_and_utf8_boundaries() {
+        assert_eq!(optional("  \0  "), None);
+        assert_eq!(optional(" a\0b ").as_deref(), Some("ab"));
+        assert_eq!(truncate("  测试  ", 5).as_deref(), Some("测"));
+        assert_eq!(truncate(" a\0测试  ", 4).as_deref(), Some("a测"));
+        assert_eq!(optional(" /products ").as_deref(), Some("/products"));
     }
 
     #[test]

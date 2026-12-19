@@ -1230,6 +1230,7 @@ fn waf_config_to_proto(
         lfi_detection: has_tag("lfi") || has_tag("file-inclusion"),
         ssrf_detection: has_tag("ssrf"),
         bot_detection: has_tag("bot"),
+        crs_mode: String::new(),
         custom_rules: rules.to_vec(),
         // Built-in managed rules travel as overrides, not `custom_rules`: the
         // data plane always loads the managed set, so a built-in rule switched
@@ -1371,6 +1372,14 @@ fn challenge_to_proto(
         Some(c) => ChallengeConfig {
             enabled: c.enabled,
             under_attack_mode: c.under_attack_mode,
+            adaptive_cc: c.adaptive_enabled.then_some(
+                pingwaf_proto::control_plane::AdaptiveCcConfig {
+                    min_rps: c.adaptive_min_rps.clamp(1, 10_000_000) as u32,
+                    latency_ms: c.adaptive_latency_ms.clamp(20, 60_000) as u32,
+                    error_percent: c.adaptive_error_percent.clamp(1, 100)
+                        as u32,
+                },
+            ),
             default_level: challenge_level::to_proto(&c.default_level),
             clearance_duration_seconds: c.clearance_duration_secs.max(0) as u32,
             exempt_paths: c.exempt_paths.clone(),
@@ -1385,6 +1394,7 @@ fn challenge_to_proto(
         None => ChallengeConfig {
             enabled: false,
             under_attack_mode: false,
+            adaptive_cc: None,
             default_level: 0,
             clearance_duration_seconds: 0,
             exempt_paths: Vec::new(),
@@ -1665,8 +1675,11 @@ async fn load_verified_bot_ranges(
     else {
         return Ok(Vec::new());
     };
-    let ranges = ip_groups::Entity::find_by_id(gid)
-        .filter(ip_groups::Column::Enabled.eq(true))
+    let Some(row) = row else {
+        return Ok(Vec::new());
+    };
+    let ranges = crate::api::ip_groups::available_to_site(row.site_id)
+        .filter(ip_groups::Column::Id.eq(gid))
         .one(db)
         .await?
         .map(|group| group.ip_ranges)
@@ -1690,6 +1703,7 @@ fn bot_protection_to_proto(
             ip_verification_enabled: false,
             dns_verification_enabled: false,
             verified_bot_ranges,
+            ..Default::default()
         };
     };
 
@@ -1706,6 +1720,16 @@ fn bot_protection_to_proto(
 
     BotProtectionConfig {
         enabled: row.enabled && row.ua_analysis,
+        detectors_enabled: Some(row.enabled),
+        ua_analysis: Some(row.ua_analysis),
+        js_detection: row.js_detection,
+        tls_fingerprint: row.tls_fingerprint,
+        behavioral_analysis: row.behavioral_analysis,
+        blocked_tls_fingerprints: row.blocked_tls_fingerprints.clone(),
+        automation_exceptions: crate::api::bot::validated_exceptions(
+            row.automation_exceptions.clone(),
+        )
+        .unwrap_or_default(),
         action: action::to_proto(&row.action),
         known_bots_whitelist,
         ip_verification_enabled: row.ip_verification_enabled,
@@ -1946,6 +1970,10 @@ pub async fn build_rule_bundle_with_groups(
         &groups,
         waf_settings.as_ref(),
     );
+    // Only operator settings and local rules determine the site master
+    // mode. A remote feed must never elevate a monitor-only deployment.
+    crate::api::rule_subscriptions::append_rules(db, site_row.id, &mut waf)
+        .await?;
     waf.rule_exceptions = rules_rows
         .iter()
         .filter(|row| {
@@ -1994,7 +2022,12 @@ pub async fn build_rule_bundle_with_groups(
             .filter_map(|row| {
                 ip_access_rule_to_proto(row, &referenced_groups, compact)
             })
-            .chain(ip_groups.iter().map(|row| ip_group_to_proto(row, compact)))
+            .chain(
+                ip_groups
+                    .iter()
+                    .filter(|group| group.apply_access)
+                    .map(|row| ip_group_to_proto(row, compact)),
+            )
             .collect(),
         geo: Some(geo_to_proto(geo.as_ref())),
         cache_rules: caches
@@ -2651,6 +2684,8 @@ mod tests {
             enabled,
             ua_analysis,
             js_detection: true,
+            automation_exceptions: serde_json::json!([]),
+            blocked_tls_fingerprints: Vec::new(),
             tls_fingerprint: false,
             behavioral_analysis: false,
             action: "challenge".to_string(),
@@ -2677,9 +2712,13 @@ mod tests {
             vec!["Googlebot".to_string(), "bingbot".to_string()]
         );
 
-        // UA analysis disabled means the data plane has nothing to enforce.
+        // Other detectors stay enabled independently of UA analysis.
         let row = bot_row(true, false);
-        assert!(!bot_protection_to_proto(Some(&row), Vec::new()).enabled);
+        let proto = bot_protection_to_proto(Some(&row), Vec::new());
+        assert!(!proto.enabled, "legacy agents must not run UA checks");
+        assert_eq!(proto.detectors_enabled, Some(true));
+        assert!(proto.js_detection);
+        assert_eq!(proto.ua_analysis, Some(false));
 
         // No row yet: disabled defaults.
         let proto = bot_protection_to_proto(None, Vec::new());
@@ -3493,6 +3532,7 @@ mod tests {
             ip_ranges: vec!["10.0.0.0/8".into(), "192.168.0.0/16".into()],
             action: "allow".into(),
             is_global: false,
+            apply_access: true,
             subscription_kind: None,
             subscription_enabled: true,
             source_url: None,
@@ -3591,6 +3631,7 @@ mod tests {
             ip_ranges: ranges.iter().map(|r| r.to_string()).collect(),
             action: "allow".into(),
             is_global: false,
+            apply_access: true,
             subscription_kind: None,
             subscription_enabled: true,
             source_url: None,

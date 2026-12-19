@@ -14,9 +14,13 @@ pub struct Model {
     pub site_id: Uuid,
     pub enabled: bool,
     pub ua_analysis: bool,
+    #[sea_orm(column_name = "js_detection_active")]
     pub js_detection: bool,
     pub tls_fingerprint: bool,
     pub behavioral_analysis: bool,
+    #[sea_orm(column_type = "JsonBinary")]
+    pub automation_exceptions: Json,
+    pub blocked_tls_fingerprints: Vec<String>,
     pub action: String,
     #[sea_orm(column_type = "JsonBinary")]
     pub known_bots_whitelist: Json,

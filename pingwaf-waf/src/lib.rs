@@ -8,6 +8,7 @@
 //!    anomaly scoring. Target ≤ 300µs.
 //! 4. Emit a [`WafVerdict`] describing the action, score and matched rules.
 
+pub mod crs;
 pub mod engine;
 pub mod normalize;
 pub mod rules;

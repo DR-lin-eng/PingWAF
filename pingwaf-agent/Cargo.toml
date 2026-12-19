@@ -16,6 +16,9 @@ openssl = ["pingap-upstream/openssl", "pingap-certificate/openssl"]
 tls-rustls = ["pingap-upstream/tls-rustls", "pingap-certificate/tls-rustls"]
 
 [dependencies]
+maxminddb = { workspace = true }
+pingwaf-waf = { path = "../pingwaf-waf" }
+hex = { workspace = true }
 pingwaf-proto = { path = "../pingwaf-proto" }
 # Tunnel target normalization and the live session registry the heartbeat reports.
 pingwaf-tunnel = { workspace = true }

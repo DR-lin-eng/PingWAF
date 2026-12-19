@@ -66,6 +66,7 @@ pub async fn seed_ip_group_defaults(
         )),
         ip_ranges: Set(Vec::new()),
         action: Set("block".to_string()),
+        apply_access: Set(true),
         is_global: Set(true),
         subscription_kind: Set(Some("url".to_string())),
         subscription_enabled: Set(true),

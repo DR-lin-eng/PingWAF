@@ -18,7 +18,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if !protoc_available {
         // Generate empty placeholder when protoc is not installed
-        println!("cargo:warning=protoc not found, generating placeholder. Install with: brew install protobuf");
+        println!(
+            "cargo:warning=protoc not found, generating placeholder. Install with: brew install protobuf"
+        );
         std::fs::write(
             out_dir.join("pingwaf.rs"),
             "// Placeholder - install protoc to generate real proto code\n",
@@ -77,6 +79,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "WafRuleException",
             "#[derive(serde::Serialize, serde::Deserialize)]",
         )
+        .type_attribute("AdaptiveCcConfig", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .type_attribute("AdaptiveCcStatus", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .type_attribute("AutomationException", "#[derive(serde::Serialize, serde::Deserialize)] #[serde(deny_unknown_fields)]")
         .compile_protos(&protos, &includes)?;
 
     Ok(())
