@@ -2035,6 +2035,42 @@ Open **Sites → Protection → Rate limiting and challenge**. Enable CC and ada
 - Three consecutive windows with origin impact lower the repeat threshold. When one route dominates at least 65% of the sample, protection also challenges new HTML navigations to that route and sheds alternate sessionless GET/HEAD requests to it. Ordinary writes never receive that first-visit treatment.
 - Three quiet windows reduce the level by one. Global observation records adaptive decisions without enforcing them. Existing CC path exemptions and site-bound clearance cookies are respected. These signals describe application pressure, not upstream link saturation.
 
+### URL-level protection
+
+Use **Sites → Web protection → Rate limiting and challenge → URL protection**.
+Save the CC master switch first. Choose **Top paths** to inspect the busiest
+method/path combinations over the last five minutes, then create a
+monitor-only rule. You can also reach these controls from site traffic
+and the site filter in Protection monitoring. The list samples at most
+20,000 access rows and indicates truncation. A traffic spike is a reason
+to investigate, not an automatic recommendation to block a path.
+
+Use exact paths or segment prefixes, optionally restricted to one method.
+A prefix of `/api` shares a budget across `/api` and `/api/items` and excludes
+`/apix`. Only one URL rule applies. Longest path wins, followed by exact
+match and a specific method. Counters are per edge and shared across the
+site's aliases. Changing query parameters never resets a quota.
+
+- Set a per-IP minute limit, a path-wide QPS cap, a maximum concurrent count or
+  a floor for adaptive detection. Zero disables an individual setting.
+  The first three apply immediately. In-flight work ends when final origin
+  headers arrive or the request ends. The adaptive floor requires sustained
+  evidence and learns its own baseline even when site adaptation is off.
+- Monitor mode records decisions. Throttling returns 429 and a retry delay.
+  Browser challenges apply to eligible HTML navigations. API clients and
+  writes receive JSON on excess. Site clearance covers the challenge-mode
+  IP quota and adaptive checks. Hard aggregate limits remain active.
+- Review per-edge heartbeat details, recent episodes and the security
+  events for each scope. Signals cover rate changes, repetition, source
+  diversity, changing queries, missing-path bursts, authentication rejects,
+  slow responses, mean latency, backlogs, upstream 429 and 5xx. Diverse
+  traffic and changing search terms alone do not enforce. Source, path
+  and query counts use fixed-size sketches and are lower bounds.
+- URL rules respect CC path and node exemptions. Fixed CC and other rules
+  still apply. Migration 132 adds an empty list by default. Back up the
+  configuration and revert that migration before downgrading older binaries.
+  [API fields and example](api.md#url-cc-rules).
+
 ## Bot Protection
 
 In **Sites → Bot protection**, enable the detectors independently. Choose log mode first to check which clients match. The verified crawler IP group, DNS checks and UA whitelist continue to apply. A UA claim alone is weak evidence of identity.
@@ -2046,7 +2082,7 @@ In **Sites → Bot protection**, enable the detectors independently. Choose log 
 | TLS | Direct OpenSSL ClientHello cipher IDs, in order without GREASE or SCSV, hashed with SHA-256. Compares configured digests and a known generic library profile claiming a browser UA. Trusted proxy sites, plaintext, Rustls and missing samples skip this signal. |
 | Behavior | Per-site and per-address bursts and repeated visits to one method/path in bounded ten-second windows |
 
-Use **Reporting node exceptions** with an exact method, path and source network, for example `POST`, `/api/node/report` and `192.0.2.10/32`. Confirm the client address in access logs and configure trusted proxy ranges first. This skips only Bot unless **Skip CC too** is checked. That option works independently of the Bot master switch and covers both fixed and adaptive CC. IP bans, access control, authentication, AI crawler policy, explicit rate rules and WAF still run. Keep authenticating the node at the origin. The query string is ignored.
+Use **Reporting node exceptions** with an exact method, path and source network, for example `POST`, `/api/node/report` and `192.0.2.10/32`. Confirm the client address in access logs and configure trusted proxy ranges first. This skips only Bot unless **Skip CC too** is checked. That option works independently of the Bot master switch and covers fixed, adaptive and URL CC. IP bans, access control, authentication, AI crawler policy, explicit rate rules and WAF still run. Keep authenticating the node at the origin. The query string is ignored.
 
 ## Subscriptions and data files
 
