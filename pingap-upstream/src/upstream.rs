@@ -2377,7 +2377,13 @@ mod tests {
         }
         assert_eq!(
             None,
-            resolve_host("nonexistent.invalid", 80, AddressFamily::Auto).await
+            // A label beyond the DNS limit cannot be wildcard-resolved.
+            resolve_host(
+                &format!("{}.invalid", "a".repeat(64)),
+                80,
+                AddressFamily::Auto
+            )
+            .await
         );
     }
 
@@ -2442,7 +2448,8 @@ mod tests {
         let peer = peer_for("localhost").await.unwrap();
         assert_eq!(443, peer.address().as_inet().unwrap().port());
         assert_eq!("localhost", peer.sni);
-        assert_eq!(true, peer_for("nonexistent.invalid").await.is_none());
+        let unresolvable = format!("{}.invalid", "a".repeat(64));
+        assert_eq!(true, peer_for(&unresolvable).await.is_none());
         assert_eq!(true, peer_for("example.com:notaport:1").await.is_none());
     }
 

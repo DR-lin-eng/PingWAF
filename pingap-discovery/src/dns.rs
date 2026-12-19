@@ -634,23 +634,21 @@ mod tests {
         // different ports. Results are paired with hosts by position, so the
         // failed lookup must keep its slot: compacting used to shift the
         // second host's IPs onto the first host's port.
+        // Use a locally invalid label and the loopback host. Public
+        // resolvers and wildcard answers must not decide this regression.
+        let invalid = format!("{}.invalid", "a".repeat(64));
         let dns = Dns::new(
-            &[
-                "no-such-host-pingap-test:8080".to_string(),
-                "api:443".to_string(),
-            ],
+            &[format!("{invalid}:8080"), "localhost:443".to_string()],
             true,
             AddressFamily::Ipv4,
         )
-        .unwrap()
-        .with_name_server("8.8.8.8".to_string())
-        .with_domain("github.com".to_string());
+        .unwrap();
 
         let (ip_list, failed_hosts) = dns.tokio_lookup_ip().await.unwrap();
         assert_eq!(2, ip_list.len());
         assert_eq!(true, ip_list[0].is_none());
         assert_eq!(true, ip_list[1].is_some());
-        assert_eq!(vec!["no-such-host-pingap-test".to_string()], failed_hosts);
+        assert_eq!(vec![invalid], failed_hosts);
 
         let discovered = dns.run_discover().await.unwrap();
         let backends = discovered.backends;

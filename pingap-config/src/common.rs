@@ -2687,7 +2687,12 @@ EHjKf0Dweb4ppL4ddgeAKU5V0qn76K2fFaE=
             result.expect_err("").to_string()
         );
 
-        conf.addrs = vec!["127.0.0.1".to_string(), "github".to_string()];
+        // A DNS label longer than 63 octets is unresolvable even when
+        // the configured resolver synthesizes addresses for unknown names.
+        conf.addrs = vec![
+            "127.0.0.1".to_string(),
+            format!("{}.invalid", "a".repeat(64)),
+        ];
         conf.discovery = Some("static".to_string());
         let result = conf.validate();
         assert_eq!(true, result.is_err());
@@ -2699,7 +2704,7 @@ EHjKf0Dweb4ppL4ddgeAKU5V0qn76K2fFaE=
                 .contains("Io error failed to lookup address information")
         );
 
-        conf.addrs = vec!["127.0.0.1".to_string(), "github.com".to_string()];
+        conf.addrs = vec!["127.0.0.1".to_string(), "localhost".to_string()];
         conf.health_check = Some("http:///".to_string());
         let result = conf.validate();
         assert_eq!(true, result.is_err());
