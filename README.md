@@ -72,6 +72,8 @@ The control plane and the data plane talk over the `ControlPlane` gRPC service (
 - **CC protection / 5-second shield** — JavaScript challenge, Proof-of-Work and interactive challenges, with HMAC-signed clearance cookies.
 - **Adaptive CC** learns healthy traffic per site and URL, combining source diversity, scanning, authentication failures, latency, upstream throttling and concurrency.
 - **[URL protection](docs/user-guide.md#url-level-protection)** lets operators turn top paths into per-IP, aggregate QPS, in-flight and adaptive rules with monitoring, throttling and browser challenges.
+- **[Peak traffic controls](docs/user-guide.md#peak-traffic-controls)** add per-IP burst limits, a FIFO waiting room for GET requests and cooldowns for selected upstream errors or failed Basic authentication.
+- **[Upload protection](docs/user-guide.md#upload-protection)** checks the final filename extension in multipart headers within the body inspection budget. Try the path-specific rule in monitor mode first.
 - **Bot protection** supports independent UA, JavaScript, OpenSSL ClientHello and behavior checks. Scope reporting-node exceptions to the source CIDR, method and exact path.
 - **Rule subscriptions** support native JSON rules and automatic inbound [OWASP CRS](https://github.com/coreruleset/coreruleset) updates. [Setup and migration notes](docs/user-guide.md#adaptive-cc-and-reporting-nodes).
 - **Defense monitor** compares traffic, displays live QPS and egress, and plots mitigation sources on a full-screen world map. Administrators can upload MMDB files or use daily GeoLite2 updates from [P3TERX](https://github.com/P3TERX/GeoLite.mmdb).

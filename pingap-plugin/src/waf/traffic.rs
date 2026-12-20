@@ -2,7 +2,7 @@
 use super::*;
 use pingwaf_agent::cache::{
     adaptive::{Evidence, InFlight, Meter, labels},
-    url_cc::{Policies, Route},
+    url_cc::{Cause, Origin, Policies, Route},
 };
 use std::sync::Mutex;
 
@@ -57,11 +57,12 @@ pub(super) struct Adaptive {
 
 pub(super) struct Scope<'a> {
     site: &'a Adaptive,
-    route: Option<&'a Route>,
+    pub(super) route: Option<&'a Route>,
 }
 
 pub(super) struct Decision {
     pub challenge: bool,
+    pub cause: Cause,
     pub observe: bool,
     pub retry_after: u64,
     pub rule_id: String,
@@ -105,6 +106,16 @@ impl Adaptive {
     }
 }
 
+#[derive(Default)]
+struct Tracked {
+    route: Option<Origin>,
+    site: Option<InFlight>,
+}
+
+pub(super) fn source_key(site_id: &str, ip: IpAddr) -> u64 {
+    HASH.hash_one((site_id, ip.to_canonical()))
+}
+
 impl Scope<'_> {
     pub(super) fn assess(
         &self,
@@ -119,7 +130,7 @@ impl Scope<'_> {
             query: (!req.query.is_empty()).then(|| HASH.hash_one(&req.query)),
             repeated: signals.repeats >= 12 || signals.hits >= 50,
         };
-        let mut tracked: [Option<InFlight>; 2] = [None, None];
+        let mut tracked = Tracked::default();
         let mut decisions = [None, None];
         if let Some(route) = self.route {
             let admission = route.admit(
@@ -132,6 +143,7 @@ impl Scope<'_> {
             if let Some(hit) = admission.decision {
                 decisions[0] = Some(Decision {
                     challenge: hit.challenge,
+                    cause: hit.cause,
                     observe: hit.observe,
                     retry_after: hit.retry_after,
                     rule_id: route.event_id.clone(),
@@ -151,7 +163,7 @@ impl Scope<'_> {
                     return decisions;
                 }
             }
-            tracked[0] = admission.guard;
+            tracked.route = admission.guard;
         }
         if let (Some(meter), Some(cfg)) =
             (&self.site.meter, self.site.config.adaptive_cc)
@@ -170,6 +182,7 @@ impl Scope<'_> {
             if level >= 2 && !signals.cleared && (challenge || throttle) {
                 decisions[1] = Some(Decision {
                     challenge,
+                    cause: Cause::Adaptive,
                     observe,
                     retry_after: 5,
                     rule_id: "adaptive_cc".into(),
@@ -185,9 +198,9 @@ impl Scope<'_> {
                 }
                 meter.observed();
             }
-            tracked[1] = Some(meter.track(signals.key, cfg.latency_ms));
+            tracked.site = Some(meter.track(signals.key, cfg.latency_ms));
         }
-        if tracked.iter().any(Option::is_some) {
+        if tracked.route.is_some() || tracked.site.is_some() {
             ctx.features
                 .get_or_insert_with(Default::default)
                 .plugin_state
@@ -198,21 +211,35 @@ impl Scope<'_> {
     }
 }
 
+pub(super) fn record_cached(ctx: &mut Ctx, status: u16) {
+    if let Some(tracked) = ctx
+        .features
+        .as_mut()
+        .and_then(|f| f.plugin_state.as_mut())
+        .and_then(|states| states.remove(TRACK))
+        .and_then(|item| item.downcast::<Tracked>().ok())
+        && let Some(mut guard) = tracked.route
+    {
+        guard.served(status);
+    }
+}
+
 pub(super) fn record_origin(ctx: &mut Ctx, status: u16) {
     let Some(guards) = ctx
         .features
         .as_mut()
         .and_then(|f| f.plugin_state.as_mut())
         .and_then(|states| states.remove(TRACK))
-        .and_then(|item| item.downcast::<[Option<InFlight>; 2]>().ok())
+        .and_then(|item| item.downcast::<Tracked>().ok())
     else {
         return;
     };
-    for guard in guards.iter().flatten() {
-        guard.response(
-            status,
-            ctx.timing.upstream_processing.map(|v| v.max(0) as u64),
-        );
+    let latency = ctx.timing.upstream_processing.map(|v| v.max(0) as u64);
+    if let Some(route) = guards.route {
+        route.response(status, latency);
+    }
+    if let Some(site) = guards.site {
+        site.response(status, latency);
     }
 }
 
@@ -225,11 +252,7 @@ pub(super) fn rate_response(
     if document {
         return rate_limit_page(request_id, "Too many requests", retry_after);
     }
-    HttpResponse::builder(http::StatusCode::TOO_MANY_REQUESTS)
-        .body(serde_json::json!({"error":"rate_limited","retry_after":retry_after,"request_id":request_id}).to_string())
-        .header((http::header::CONTENT_TYPE,HeaderValue::from_static("application/json")))
-        .header((http::header::RETRY_AFTER,HeaderValue::from_str(&retry_after.to_string()).unwrap_or(HeaderValue::from_static("5"))))
-        .no_store().finish()
+    crate::challenge::json_limit(request_id, retry_after, "rate_limited")
 }
 
 #[derive(Default)]
@@ -315,7 +338,7 @@ impl Signals {
             s.route = HASH.hash_one((&req.method, &req.path));
             s.read = matches!(req.method.as_str(), "GET" | "HEAD");
             if let Some(ip) = ip {
-                s.key = HASH.hash_one((site_id, ip.to_canonical()));
+                s.key = source_key(site_id, ip);
                 s.has_source = true;
                 if count_visits {
                     let mut group = VISITORS[s.key as usize % VISITORS.len()]
@@ -349,23 +372,11 @@ impl Signals {
     }
 }
 
-fn is_document(req: &RequestData) -> bool {
-    if req.method != "GET" {
-        return false;
-    }
-    let mut html = false;
-    for (name, value) in &req.headers {
-        if name.eq_ignore_ascii_case("accept") {
-            html |= contains_ignore_case(value, "text/html");
-        } else if (name.eq_ignore_ascii_case("sec-fetch-dest")
-            && !matches!(value.as_str(), "document" | "iframe"))
-            || name.eq_ignore_ascii_case("upgrade")
-            || name.eq_ignore_ascii_case("authorization")
-        {
-            return false;
-        }
-    }
-    html
+pub(super) fn is_document(req: &RequestData) -> bool {
+    crate::challenge::is_document(
+        &req.method,
+        req.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    )
 }
 
 #[cfg(test)]

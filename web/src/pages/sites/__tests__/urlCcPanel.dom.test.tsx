@@ -71,3 +71,46 @@ describe('URL protection panel', () => {
     expect(challengeApi.update).not.toHaveBeenCalled()
   })
 })
+
+describe('URL CC admission editor', () => {
+  const edit = () => act(() => container.querySelector<HTMLButtonElement>('button[aria-label^="common.edit"]')!.click())
+  const control = (label: string) => [...document.querySelectorAll<HTMLLabelElement>('[role=dialog] label')]
+    .find(el => el.textContent?.includes(label))!.control as HTMLButtonElement
+  it('persists a burst, a queue and a client error limit with the selected status codes', async () => {
+    await render(true)
+    edit()
+    for (const option of ['urlCc.burst', 'urlCc.errorLimit', 'urlCc.basicErrors', 'urlCc.room']) {
+      act(() => control(option).click())
+    }
+    expect(control('urlCc.basicErrors').getAttribute('aria-checked')).toBe('true')
+    act(() => [...document.querySelectorAll<HTMLButtonElement>('[role=dialog] [role=checkbox]')].find(el => el.textContent === '401')!.click())
+    expect(control('urlCc.basicErrors').getAttribute('aria-checked')).toBe('false')
+    expect(control('urlCc.basicErrors').disabled).toBe(true)
+    const save = [...document.querySelectorAll<HTMLButtonElement>('[role=dialog] button')].find(el => el.textContent === 'common.save')!
+    await act(async () => { save.click() })
+    expect(challengeApi.update).toHaveBeenCalledWith('demo', {
+      url_cc_if_updated_at: initial.updated_at,
+      url_cc_rules: [{
+        ...rule,
+        ip_burst: { requests: 20, window_secs: 5, cooldown_secs: 10 },
+        error_limit: { status_codes: [403], threshold: 10, window_secs: 60, cooldown_secs: 120, include_basic_auth: false },
+        waiting_room: { active_ips: 100, idle_secs: 60, queue_size: 200 },
+      }],
+    })
+  })
+  it('does not enable automatic navigation retries for writes', async () => {
+    await render(true, { ...initial, url_cc_rules: [{ ...rule, method: 'POST' }] })
+    edit()
+    expect(control('urlCc.room').disabled).toBe(true)
+    expect(control('urlCc.burst').disabled).toBe(false)
+  })
+  it('warns about an incompatible edge even when it can report no enabled base rule', async () => {
+    const policy = { ...rule, ip_rpm: 0, ip_burst: { requests: 5, window_secs: 1, cooldown_secs: 30 } }
+    client.setQueryData(['sites', 'demo', 'challenge', 'urls', initial.updated_at], [
+      { agent_id: 'old-edge', reported_at: initial.updated_at, admission_supported: false, items: [] },
+    ])
+    await render(false, { ...initial, url_cc_rules: [policy] })
+    expect(container.textContent).toContain('urlCc.unsupported')
+    expect(container.textContent).toContain('urlCc.burstSummary')
+  })
+})

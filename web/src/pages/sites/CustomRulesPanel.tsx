@@ -26,6 +26,7 @@ import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
 import { RuleSubscriptions } from './RuleSubscriptions'
 import { RuleDialog } from '@/components/waf/RuleDialog'
+import { uploadRulePreset } from '@/lib/uploadRule'
 import { buildRuleColumns } from './ruleColumns'
 import { deriveWafConfig, ruleKeys, rulesApi } from '@/api/rules'
 import { wafSettingsApi, wafSettingsKeys } from '@/api/wafSettings'
@@ -56,6 +57,7 @@ export function CustomRulesPanel() {
   const [enabledFilter, setEnabledFilter] = useState('')
   const [dialogOpen, setDialogOpen] = useState(false)
   const [editing, setEditing] = useState<Rule | null>(null)
+  const [uploadPreset, setUploadPreset] = useState(false)
   const [presetTags, setPresetTags] = useState<string[] | undefined>(undefined)
   const [pendingDelete, setPendingDelete] = useState<Rule | null>(null)
   const [pendingGroupDelete, setPendingGroupDelete] = useState<RuleGroup | null>(null)
@@ -203,13 +205,15 @@ export function CustomRulesPanel() {
     },
   })
 
-  const openCreate = (tags?: string[]) => {
+  const openCreate = (tags?: string[], upload = false) => {
+    setUploadPreset(upload)
     setEditing(null)
     setPresetTags(tags)
     setDialogOpen(true)
   }
 
   const openEdit = (rule: Rule) => {
+    setUploadPreset(false)
     setEditing(rule)
     setPresetTags(undefined)
     setDialogOpen(true)
@@ -455,14 +459,15 @@ export function CustomRulesPanel() {
               description={t('pages.waf.customRulesHint')}
               action={
                 canWrite ? (
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    icon={<Plus weight="bold" className="h-4 w-4" />}
-                    onClick={() => openCreate()}
-                  >
-                    {t('common.add')}
-                  </Button>
+                  <div className="flex flex-wrap gap-2">
+                    <Button size="sm" variant="secondary" onClick={() => openCreate(['upload'], true)}>
+                      {t('pages.waf.fileRule')}
+                    </Button>
+                    <Button size="sm" variant="primary" icon={<Plus weight="bold" className="h-4 w-4" />}
+                      onClick={() => openCreate()}>
+                      {t('common.add')}
+                    </Button>
+                  </div>
                 ) : undefined
               }
             />
@@ -589,6 +594,8 @@ export function CustomRulesPanel() {
         groups={groups}
         rule={editing}
         presetTags={presetTags}
+        createPreset={uploadPreset && !editing
+          ? uploadRulePreset(t('pages.waf.fileRule'), t('pages.waf.fileRuleDescription')) : undefined}
       />
 
       <Dialog

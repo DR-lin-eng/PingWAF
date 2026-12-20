@@ -18,6 +18,7 @@ pub(super) fn validate(rules: &[UrlCcRule]) -> Result<(), String> {
         return Err("at most 32 URL CC rules per site".into());
     }
     let mut scopes = std::collections::HashSet::new();
+    let mut room_entries = 0;
     for (index, rule) in rules.iter().enumerate() {
         let err = |why: &str| format!("URL CC rule {}: {why}", index + 1);
         if rule.name.trim().is_empty()
@@ -59,12 +60,32 @@ pub(super) fn validate(rules: &[UrlCcRule]) -> Result<(), String> {
         if !scopes.insert((&rule.method, &rule.match_type, path)) {
             return Err(err("duplicate scope"));
         }
+        if rule.ip_burst.is_some_and(|burst| !burst.valid()) {
+            return Err(err("ip_burst requires 1–100000 requests, a 1–60 second window and 0–3600 seconds of cooldown"));
+        }
+        if rule
+            .error_limit
+            .as_ref()
+            .is_some_and(|errors| !errors.valid())
+        {
+            return Err(err("error_limit requires 1–16 distinct 4xx codes, a threshold of 1–100000, a 1–600 second window and 1–3600 seconds of cooldown. Include 401 for Basic auth"));
+        }
+        if let Some(room) = rule.waiting_room {
+            if rule.method != "GET" || !room.valid() {
+                return Err(err("waiting_room requires GET, 1–4096 active IPs, 5–3600 idle seconds and a queue of 1–8192 IPs"));
+            }
+            room_entries += room.active_ips + room.queue_size;
+            if room_entries > 16_384 {
+                return Err(err(
+                    "at most 16384 active and waiting IP slots per site",
+                ));
+            }
+        }
         if rule.max_inflight > 1_000_000
             || [rule.ip_rpm, rule.max_rps, rule.min_rps]
                 .into_iter()
                 .any(|value| value > 10_000_000)
-            || (rule.ip_rpm | rule.max_rps | rule.max_inflight | rule.min_rps)
-                == 0
+            || (!rule.has_base_limits() && !rule.has_admission())
         {
             return Err(err(
                 "enable at least one limit, within the allowed range",
@@ -95,6 +116,7 @@ pub(crate) fn policy(c: &challenge_settings::Model) -> Option<UrlCcPolicy> {
     rules.iter().any(|r| r.enabled).then(|| UrlCcPolicy {
         revision: c.updated_at.timestamp_micros(),
         rules,
+        admission_rules: Vec::new(),
         latency_ms: c.adaptive_latency_ms.clamp(20, 60_000) as u32,
         error_percent: c.adaptive_error_percent.clamp(1, 100) as u32,
     })
@@ -222,5 +244,140 @@ mod tests {
             }
         ])
         .is_ok());
+    }
+
+    #[test]
+    fn admission_only_rules_require_valid_bounds_and_get_for_queues() {
+        use pingwaf_proto::{UrlCcBurst, UrlCcWaitingRoom};
+        let burst = UrlCcBurst {
+            requests: 1,
+            window_secs: 1,
+            cooldown_secs: 0,
+        };
+        let mut r = UrlCcRule {
+            ip_rpm: 0,
+            ip_burst: Some(burst),
+            ..rule()
+        };
+        assert_eq!(parse_rules(&json!([r])).unwrap(), vec![r.clone()]);
+        for bad in [
+            UrlCcBurst {
+                requests: 0,
+                ..burst
+            },
+            UrlCcBurst {
+                requests: 100001,
+                ..burst
+            },
+            UrlCcBurst {
+                window_secs: 0,
+                ..burst
+            },
+            UrlCcBurst {
+                window_secs: 61,
+                ..burst
+            },
+            UrlCcBurst {
+                cooldown_secs: 3601,
+                ..burst
+            },
+        ] {
+            r.ip_burst = Some(bad);
+            assert!(validate(&[r.clone()]).is_err());
+        }
+        r.ip_burst = None;
+        let room = UrlCcWaitingRoom {
+            active_ips: 4096,
+            idle_secs: 3600,
+            queue_size: 8192,
+        };
+        r.waiting_room = Some(room);
+        assert!(validate(&[r.clone()]).is_err());
+        r.method = "GET".into();
+        assert_eq!(parse_rules(&json!([r])).unwrap(), vec![r.clone()]);
+        let other = UrlCcRule {
+            path: "/other".into(),
+            ..r.clone()
+        };
+        assert!(validate(&[r.clone(), other]).is_err());
+        let mut data = json!([r]);
+        data[0]["waiting_room"]["unused"] = json!(false);
+        assert!(parse_rules(&data).is_err());
+        for bad in [
+            UrlCcWaitingRoom {
+                active_ips: 0,
+                ..room
+            },
+            UrlCcWaitingRoom {
+                active_ips: 4097,
+                ..room
+            },
+            UrlCcWaitingRoom {
+                idle_secs: 4,
+                ..room
+            },
+            UrlCcWaitingRoom {
+                idle_secs: 3601,
+                ..room
+            },
+            UrlCcWaitingRoom {
+                queue_size: 0,
+                ..room
+            },
+            UrlCcWaitingRoom {
+                queue_size: 8193,
+                ..room
+            },
+        ] {
+            r.waiting_room = Some(bad);
+            assert!(validate(&[r.clone()]).is_err());
+        }
+    }
+
+    #[test]
+    fn error_budget_is_for_selected_client_errors_only() {
+        let valid = pingwaf_proto::UrlCcErrors {
+            status_codes: vec![401, 403],
+            threshold: 6,
+            window_secs: 30,
+            cooldown_secs: 60,
+            include_basic_auth: true,
+        };
+        let mut r = UrlCcRule {
+            ip_rpm: 0,
+            error_limit: Some(valid.clone()),
+            ..rule()
+        };
+        assert_eq!(parse_rules(&json!([r])).unwrap(), vec![r.clone()]);
+        for codes in [
+            vec![],
+            vec![500, 401],
+            vec![401, 401],
+            vec![404],
+            vec![301, 401],
+            (400..=416).collect(),
+        ] {
+            r.error_limit = Some(pingwaf_proto::UrlCcErrors {
+                status_codes: codes,
+                ..valid.clone()
+            });
+            assert!(parse_rules(&json!([r])).is_err());
+        }
+        for (threshold, window_secs, cooldown_secs) in [
+            (0, 1, 1),
+            (100001, 1, 1),
+            (1, 601, 1),
+            (1, 0, 1),
+            (1, 1, 3601),
+            (1, 1, 0),
+        ] {
+            let bad = pingwaf_proto::UrlCcErrors {
+                threshold,
+                window_secs,
+                cooldown_secs,
+                ..valid.clone()
+            };
+            assert!(!bad.valid());
+        }
     }
 }

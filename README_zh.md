@@ -71,6 +71,8 @@
 ### 🤖 CC 与 Bot 防护
 - **CC 防护 / 5 秒盾**——JavaScript 挑战、PoW（工作量证明）与交互式挑战，配合 HMAC 签名 clearance cookie。
 - **自适应 CC** 按站点和 URL 学习健康流量，结合来源分布、路径扫描、认证拒绝、慢请求、源站 429/5xx 与积压逐级处置。
+- **URL 高级 CC** 支持连续恢复的单 IP 突发额度、GET 高峰等候室、选定 4xx / Basic 认证失败冷却和旧节点能力提示，排队与 API 超限均返回带 `Retry-After` 的安全响应。
+- **上传类型规则** 支持在 multipart 文件头中按最后扩展名拦截 PHP、JSP 等危险上传，采用有界请求体检查，阻断的文件不会到达源站。
 - **[URL 级 CC](docs/zh/user-guide.md#url-级-cc-防护)** 从热门路径配置单 IP、总 QPS、在途请求和自适应阈值，支持观察、限流和浏览器质询。
 - **Bot 防护** 支持独立的 UA、JavaScript、OpenSSL ClientHello 指纹与行为检测。可按来源网段、方法和精确路径设置上报例外。
 - **规则订阅** 支持原生 JSON 规则及 [OWASP CRS](https://github.com/coreruleset/coreruleset) 入站规则自动更新。详见[配置与升级说明](docs/zh/user-guide.md#自适应-ccbot-与节点上报)。

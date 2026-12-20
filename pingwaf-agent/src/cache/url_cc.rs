@@ -10,57 +10,19 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
-const CLIENT_SETS: usize = 16_384;
+mod clients;
+mod errors;
+pub use errors::Origin;
+#[cfg(test)]
+mod tests;
+mod waiting_room;
+
+use waiting_room::WaitingRoom;
 static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
-static CLIENTS: LazyLock<Box<[Mutex<[Client; 4]>]>> =
-    LazyLock::new(|| (0..CLIENT_SETS).map(|_| Mutex::default()).collect());
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-#[derive(Clone, Copy, Default)]
-struct Client {
-    scope: u64,
-    source: u64,
-    start: u64,
-    burst_start: u64,
-    last: u64,
-    hits: u32,
-    burst: u32,
-}
-
-// Four independent ways, matching the full (rule, source) pair. Churn can
-// evict stale evidence, but cannot charge another visitor's quota.
-fn visit(slots: &mut [Client; 4], scope: u64, source: u64, now: u64) -> Client {
-    let index = slots
-        .iter()
-        .position(|c| c.scope == scope && c.source == source)
-        .or_else(|| {
-            slots
-                .iter()
-                .position(|c| c.scope == 0 || now.saturating_sub(c.last) >= 60)
-        })
-        .unwrap_or_else(|| (0..4).min_by_key(|i| slots[*i].last).unwrap_or(0));
-    let c = &mut slots[index];
-    if c.scope != scope || c.source != source {
-        *c = Client {
-            scope,
-            source,
-            start: now,
-            burst_start: now,
-            ..Default::default()
-        };
-    }
-    if now.saturating_sub(c.start) >= 60 {
-        c.start = now;
-        c.hits = 0;
-    }
-    if now.saturating_sub(c.burst_start) >= 10 {
-        c.burst_start = now;
-        c.burst = 0;
-    }
-    c.last = now;
-    c.hits = c.hits.saturating_add(1);
-    c.burst = c.burst.saturating_add(1);
-    *c
+fn millis() -> u64 {
+    START.elapsed().as_millis() as u64
 }
 
 #[derive(Default)]
@@ -87,6 +49,11 @@ impl Rate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
     Ip,
+    Burst,
+    Cooldown,
+    Errors,
+    Waiting,
+    QueueFull,
     Rate,
     Inflight,
     Adaptive,
@@ -96,6 +63,11 @@ impl Cause {
     pub fn label(self) -> &'static str {
         match self {
             Self::Ip => "per-IP quota",
+            Self::Burst => "per-IP burst",
+            Self::Errors => "repeated client errors",
+            Self::Cooldown => "per-IP cooldown",
+            Self::Waiting => "waiting room",
+            Self::QueueFull => "waiting room full",
             Self::Rate => "URL request rate",
             Self::Inflight => "in-flight limit",
             Self::Adaptive => "adaptive URL pressure",
@@ -112,7 +84,7 @@ pub struct Decision {
 
 pub struct Admission {
     pub decision: Option<Decision>,
-    pub guard: Option<InFlight>,
+    pub guard: Option<Origin>,
 }
 
 pub struct Route {
@@ -122,6 +94,13 @@ pub struct Route {
     scope: u64,
     health: AdaptiveCcConfig,
     rate: Rate,
+    room: Option<Arc<WaitingRoom>>,
+    errors: Option<Arc<errors::Policy>>,
+    error_hits: AtomicU64,
+    burst_hits: AtomicU64,
+    cooldown_hits: AtomicU64,
+    waiting_hits: AtomicU64,
+    queue_full_hits: AtomicU64,
     ip_hits: AtomicU64,
     rate_hits: AtomicU64,
     inflight_hits: AtomicU64,
@@ -149,6 +128,13 @@ impl Route {
                 latency_ms: policy.latency_ms.clamp(20, 60000),
                 error_percent: policy.error_percent.clamp(1, 100),
             },
+            room: WaitingRoom::new(&rule),
+            errors: errors::Policy::build(&rule),
+            error_hits: AtomicU64::default(),
+            burst_hits: AtomicU64::new(0),
+            cooldown_hits: AtomicU64::new(0),
+            waiting_hits: AtomicU64::new(0),
+            queue_full_hits: AtomicU64::new(0),
             rule,
             meter: Arc::new(Meter::new(Baseline::default())),
             rate: Rate::default(),
@@ -160,103 +146,198 @@ impl Route {
         }
     }
 
+    fn source_scope(&self, monitor: bool) -> u64 {
+        self.scope | (u64::from(monitor && self.rule.has_admission()) << 63)
+    }
+
+    /// Basic auth runs before the normal CC gate. Check a live cooldown
+    /// without spending a request token or reserving a waiting-room seat.
+    pub fn basic_cooldown(&self, ip: u64, observe: bool) -> Option<u64> {
+        let policy = self.errors.as_ref().filter(|p| p.basic_enabled())?;
+        let monitor = observe || self.rule.mode == "monitor";
+        let remaining =
+            policy.remaining(self.source_scope(monitor), ip, millis())?;
+        if !monitor {
+            self.note(Cause::Errors, ip, false);
+        }
+        Some(remaining)
+    }
+
+    pub fn observe_basic_limit(&self, ip: u64) {
+        self.note(Cause::Errors, ip, true);
+    }
+
+    pub fn basic_rejected(&self, ip: u64, observe: bool) {
+        if let Some(policy) = self.errors.as_ref().filter(|p| p.basic_enabled())
+        {
+            let monitor = observe || self.rule.mode == "monitor";
+            policy.rejected(self.source_scope(monitor), ip, millis());
+        }
+    }
+
     pub fn admit(
+        &self,
+        ev: Evidence,
+        document: bool,
+        read: bool,
+        cleared: bool,
+        observe: bool,
+    ) -> Admission {
+        self.admit_at(ev, document, read, cleared, observe, millis())
+    }
+
+    fn admit_at(
         &self,
         mut ev: Evidence,
         document: bool,
         read: bool,
         cleared: bool,
         observe: bool,
+        now_ms: u64,
     ) -> Admission {
-        let now = START.elapsed().as_secs();
+        let now = now_ms / 1000;
         let rule = &self.rule;
         let monitor = observe || rule.mode == "monitor";
-        let client = ev
+        let solved = rule.mode == "challenge" && cleared;
+        // Simulation and enforcement have distinct identities so an
+        // observation-only cooldown cannot become a live refusal.
+        let scope = self.source_scope(monitor);
+        let burst = rule.ip_burst.filter(|b| b.valid() && !solved);
+        let (client, burst_hit) = ev
             .source
-            .filter(|_| rule.ip_rpm != 0 || rule.min_rps != 0)
+            .filter(|_| {
+                rule.ip_rpm != 0 || rule.min_rps != 0 || burst.is_some()
+            })
             .map(|source| {
-                let idx = (source ^ self.scope.wrapping_mul(0x9e3779b9))
-                    as usize
-                    % CLIENT_SETS;
-                let mut slots =
-                    CLIENTS[idx].lock().unwrap_or_else(|e| e.into_inner());
-                visit(&mut slots, self.scope, source, now)
-            });
-        // Scope-specific repetition. Activity on /images must never make
-        // the first visit to /checkout look like a repeated request.
+                let (c, hit) = clients::record(scope, source, now_ms, burst);
+                (Some(c), hit)
+            })
+            .unwrap_or_default();
         ev.repeated = client.is_some_and(|c| c.burst >= 12);
         let level = self.meter.record(self.health, ev);
         let key = ev.source.unwrap_or(ev.route);
-        let solved = rule.mode == "challenge" && cleared;
-        let ip_exceeded = client
-            .filter(|c| !solved && rule.ip_rpm > 0 && c.hits > rule.ip_rpm);
-        // A request that already exceeded its IP budget cannot occupy
-        // an in-flight slot. The monitor still tracks the real workload.
-        let guard = if monitor || ip_exceeded.is_none() {
-            self.meter.try_track(
-                key,
-                self.health.latency_ms,
-                if monitor { 0 } else { rule.max_inflight },
-            )
-        } else {
-            None
-        };
-        let hit = if let Some(c) = ip_exceeded {
-            Some((
-                Cause::Ip,
-                60_u64.saturating_sub(now.saturating_sub(c.start)).max(1),
-            ))
-        } else if rule.max_inflight > 0
-            && guard.as_ref().is_none_or(|g| g.active > rule.max_inflight)
-        {
-            Some((Cause::Inflight, 1))
-        } else if !self.rate.allow(now, rule.max_rps) {
-            Some((Cause::Rate, 1))
-        } else if rule.min_rps > 0 && level >= 2 && !cleared {
-            // At an explicitly protected URL, distributed failures may
-            // warrant admission control even without a repeating source.
-            let flags = self.meter.flags();
-            let scan_or_auth =
-                flags & (cc_signal::PATH_SCAN | cc_signal::AUTH_REJECTS) != 0
+        let ip_hit = client
+            .filter(|c| !solved && rule.ip_rpm > 0 && c.hits > rule.ip_rpm)
+            .map(|c| {
+                (
+                    Cause::Ip,
+                    60_u64.saturating_sub(now.saturating_sub(c.start)).max(1),
+                )
+            });
+
+        // Source limits run before the waiting room. Only a visitor who can
+        // enter the room should occupy aggregate QPS or an in-flight slot.
+        let mut guard = None;
+        let mut seat = None;
+        let error_hit = self
+            .errors
+            .as_ref()
+            .zip(ev.source)
+            .and_then(|(policy, ip)| policy.remaining(scope, ip, now_ms))
+            .map(|remaining| (Cause::Errors, remaining));
+        let hit = error_hit.or(burst_hit).or(ip_hit).or_else(|| {
+            let mut reserve = || {
+                guard = self.meter.try_track(
+                    key,
+                    self.health.latency_ms,
+                    if monitor { 0 } else { rule.max_inflight },
+                );
+                if rule.max_inflight > 0
+                    && guard
+                        .as_ref()
+                        .is_none_or(|g| g.active > rule.max_inflight)
+                {
+                    return Some((Cause::Inflight, 1));
+                }
+                if !self.rate.allow(now, rule.max_rps) {
+                    return Some((Cause::Rate, 1));
+                }
+                if rule.min_rps == 0 || level < 2 || cleared {
+                    return None;
+                }
+                let flags = self.meter.flags();
+                let scan_or_auth = flags
+                    & (cc_signal::PATH_SCAN | cc_signal::AUTH_REJECTS)
+                    != 0
                     && flags & cc_signal::DISTRIBUTED != 0;
-            let hot = level >= 3 && self.meter.hot(ev.route);
-            let repeat = client
-                .is_some_and(|c| c.burst >= if level >= 3 { 12 } else { 20 });
-            (repeat
-                || (read
-                    && (hot || scan_or_auth)
-                    && (document || self.meter.shed_read())))
-            .then_some((Cause::Adaptive, 5))
-        } else {
-            None
-        };
-        let decision = hit.map(|(cause, retry_after)| {
-            let counter = match cause {
-                Cause::Ip => &self.ip_hits,
-                Cause::Rate => &self.rate_hits,
-                Cause::Inflight => &self.inflight_hits,
-                Cause::Adaptive => &self.adaptive_hits,
+                let hot = level >= 3 && self.meter.hot(ev.route);
+                let repeat = client.is_some_and(|c| {
+                    c.burst >= if level >= 3 { 12 } else { 20 }
+                });
+                (repeat
+                    || (read
+                        && (hot || scan_or_auth)
+                        && (document || self.meter.shed_read())))
+                .then_some((Cause::Adaptive, 5))
             };
-            counter.fetch_add(1, Relaxed);
-            self.meter.limited(key);
-            let second = chrono::Utc::now().timestamp().max(0) as u64;
-            if second > self.last_hit_at.load(Relaxed) {
-                self.last_hit_at.fetch_max(second, Relaxed);
-            }
-            if monitor {
-                self.meter.observed();
+            if let Some(room) = &self.room {
+                match room.check(ev.source, now_ms, monitor, reserve) {
+                    Ok(claim) => {
+                        seat = Some(claim);
+                        None
+                    },
+                    Err(hit) => Some(hit),
+                }
             } else {
-                self.meter.mitigated();
+                reserve()
             }
+        });
+        if monitor && guard.is_none() {
+            guard = Some(self.meter.track(key, self.health.latency_ms));
+        }
+        let decision = hit.map(|(cause, retry_after)| {
+            self.note(cause, key, monitor);
             Decision {
                 cause,
                 retry_after,
-                challenge: rule.mode == "challenge" && document && !cleared,
+                challenge: rule.mode == "challenge"
+                    && document
+                    && !cleared
+                    && !matches!(
+                        cause,
+                        Cause::Waiting | Cause::QueueFull | Cause::Errors
+                    ),
                 observe: monitor,
             }
         });
-        let guard = guard.filter(|_| monitor || decision.is_none());
+        let guard =
+            guard
+                .filter(|_| monitor || decision.is_none())
+                .map(|guard| {
+                    Origin::new(
+                        guard,
+                        self.errors.as_ref(),
+                        scope,
+                        ev.source,
+                        seat,
+                    )
+                });
         Admission { decision, guard }
+    }
+
+    fn note(&self, cause: Cause, key: u64, monitor: bool) {
+        let counter = match cause {
+            Cause::Errors => &self.error_hits,
+            Cause::Ip => &self.ip_hits,
+            Cause::Burst => &self.burst_hits,
+            Cause::Cooldown => &self.cooldown_hits,
+            Cause::Waiting => &self.waiting_hits,
+            Cause::QueueFull => &self.queue_full_hits,
+            Cause::Rate => &self.rate_hits,
+            Cause::Inflight => &self.inflight_hits,
+            Cause::Adaptive => &self.adaptive_hits,
+        };
+        counter.fetch_add(1, Relaxed);
+        self.meter.limited(key);
+        let second = chrono::Utc::now().timestamp().max(0) as u64;
+        if second > self.last_hit_at.load(Relaxed) {
+            self.last_hit_at.fetch_max(second, Relaxed);
+        }
+        if monitor {
+            self.meter.observed();
+        } else {
+            self.meter.mitigated();
+        }
     }
 }
 
@@ -269,7 +350,7 @@ pub struct Policies {
 impl Policies {
     fn compile(policy: &UrlCcPolicy, old: Option<&Self>) -> Self {
         let mut entries: Vec<_> = policy
-            .rules
+            .effective_rules()
             .iter()
             .take(pingwaf_proto::MAX_URL_CC_RULES)
             .enumerate()
@@ -359,18 +440,43 @@ impl Policies {
     pub(super) fn snapshot(&self, observe: bool) -> Vec<UrlCcStatus> {
         self.entries
             .iter()
-            .map(|(index, route)| UrlCcStatus {
-                rule_index: *index,
-                revision: self.revision(),
-                sample: Some(route.meter.snapshot(
-                    route.health,
-                    observe || route.rule.mode == "monitor",
-                )),
-                ip_hits: route.ip_hits.load(Relaxed),
-                rate_hits: route.rate_hits.load(Relaxed),
-                inflight_hits: route.inflight_hits.load(Relaxed),
-                adaptive_hits: route.adaptive_hits.load(Relaxed),
-                last_hit_at: route.last_hit_at.load(Relaxed) as i64,
+            .map(|(index, route)| {
+                let observing = observe || route.rule.mode == "monitor";
+                let (active_ips, waiting_ips, admitted_from_queue) = route
+                    .room
+                    .as_ref()
+                    .map(|r| r.snapshot(millis(), observing))
+                    .unwrap_or_default();
+                UrlCcStatus {
+                    error_hits: route.error_hits.load(Relaxed),
+                    origin_errors: route
+                        .errors
+                        .as_ref()
+                        .map_or(0, |p| p.origin.load(Relaxed)),
+                    basic_auth_failures: route
+                        .errors
+                        .as_ref()
+                        .map_or(0, |p| p.basic.load(Relaxed)),
+                    error_cooldowns: route
+                        .errors
+                        .as_ref()
+                        .map_or(0, |p| p.cooldowns.load(Relaxed)),
+                    active_ips,
+                    waiting_ips,
+                    admitted_from_queue,
+                    burst_hits: route.burst_hits.load(Relaxed),
+                    cooldown_hits: route.cooldown_hits.load(Relaxed),
+                    waiting_hits: route.waiting_hits.load(Relaxed),
+                    queue_full_hits: route.queue_full_hits.load(Relaxed),
+                    rule_index: *index,
+                    revision: self.revision(),
+                    sample: Some(route.meter.snapshot(route.health, observing)),
+                    ip_hits: route.ip_hits.load(Relaxed),
+                    rate_hits: route.rate_hits.load(Relaxed),
+                    inflight_hits: route.inflight_hits.load(Relaxed),
+                    adaptive_hits: route.adaptive_hits.load(Relaxed),
+                    last_hit_at: route.last_hit_at.load(Relaxed) as i64,
+                }
             })
             .collect()
     }
@@ -406,273 +512,5 @@ impl RuleCache {
             *entry = Arc::new(Policies::compile(policy, Some(entry.value())));
         }
         Arc::clone(entry.value())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rule(path: &str, method: &str, kind: &str) -> UrlCcRule {
-        UrlCcRule {
-            name: "sample".into(),
-            enabled: true,
-            method: method.into(),
-            path: path.into(),
-            match_type: kind.into(),
-            mode: "throttle".into(),
-            ip_rpm: 2,
-            ..Default::default()
-        }
-    }
-    fn config(rules: Vec<UrlCcRule>) -> UrlCcPolicy {
-        UrlCcPolicy {
-            rules,
-            revision: 8,
-            latency_ms: 500,
-            error_percent: 15,
-        }
-    }
-    fn visit_from(ip: u64) -> Evidence {
-        Evidence {
-            source: Some(ip),
-            route: 42,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn specific_scopes_win_without_matching_siblings() {
-        let group = Policies::compile(
-            &config(vec![
-                rule("/api", "*", "prefix"),
-                rule("/api/items", "*", "exact"),
-                rule("/api/items", "*", "prefix"),
-                rule("/api/items", "POST", "exact"),
-                UrlCcRule {
-                    enabled: false,
-                    ..rule("/api/items/1", "GET", "exact")
-                },
-            ]),
-            None,
-        );
-        assert_eq!(
-            group.find("POST", "/api/items").unwrap().rule.method,
-            "POST"
-        );
-        assert_eq!(
-            group.find("GET", "/api/items").unwrap().rule.match_type,
-            "exact"
-        );
-        assert_eq!(
-            group.find("GET", "/api/items/1").unwrap().rule.path,
-            "/api/items"
-        );
-        assert!(group.find("GET", "/api-other").is_none());
-        assert_eq!(
-            group.find("GET", "/api//items").unwrap().rule.match_type,
-            "exact"
-        );
-        assert_eq!(group.find("GET", "/api").unwrap().rule.path, "/api");
-    }
-
-    #[test]
-    fn counters_isolate_rules_visitors_and_sites_and_survive_unrelated_sync() {
-        let mut cfg = config(vec![rule("/api", "*", "prefix")]);
-        let first = Policies::compile(&cfg, None);
-        let second = Policies::compile(&cfg, None);
-        let r = first.find("POST", "/api/a").unwrap();
-        for _ in 0..2 {
-            assert!(r
-                .admit(visit_from(1), false, false, false, false)
-                .decision
-                .is_none());
-        }
-        assert!(r
-            .admit(visit_from(2), false, false, false, false)
-            .decision
-            .is_none());
-        assert!(second
-            .find("GET", "/api")
-            .unwrap()
-            .admit(visit_from(1), false, true, false, false)
-            .decision
-            .is_none());
-        cfg.revision += 1;
-        cfg.rules.insert(0, rule("/elsewhere", "GET", "exact"));
-        let third = Policies::compile(&cfg, Some(&first));
-        let hit = third.find("GET", "/api/b").unwrap().admit(
-            visit_from(1),
-            false,
-            true,
-            false,
-            false,
-        );
-        assert!(hit.guard.is_none());
-        assert_eq!(hit.decision.unwrap().cause, Cause::Ip);
-        let status = third
-            .snapshot(false)
-            .into_iter()
-            .find(|r| r.rule_index == 1)
-            .unwrap();
-        assert_eq!(status.revision, 9);
-        assert_eq!(status.ip_hits, 1);
-        assert_eq!(status.sample.unwrap().mitigated, 1);
-        cfg.rules[1].ip_rpm = 1;
-        let changed = Policies::compile(&cfg, Some(&third));
-        assert!(changed
-            .find("GET", "/api")
-            .unwrap()
-            .admit(visit_from(1), false, true, false, false)
-            .decision
-            .is_none());
-    }
-
-    #[test]
-    fn observation_is_not_enforcement_and_api_writes_never_receive_js() {
-        let mut r = rule("/x", "*", "exact");
-        r.mode = "challenge".into();
-        r.ip_rpm = 1;
-        let group = Policies::compile(&config(vec![r]), None);
-        let route = group.find("GET", "/x").unwrap();
-        assert!(route
-            .admit(visit_from(1), true, true, false, false)
-            .decision
-            .is_none());
-        let seen = route.admit(visit_from(1), true, true, false, true);
-        assert!(seen.guard.is_some());
-        assert!(seen.decision.unwrap().observe);
-        assert!(
-            !route
-                .admit(visit_from(1), false, false, false, false)
-                .decision
-                .unwrap()
-                .challenge
-        );
-        assert!(
-            route
-                .admit(visit_from(1), true, true, false, false)
-                .decision
-                .unwrap()
-                .challenge
-        );
-        assert!(route
-            .admit(visit_from(1), true, true, true, false)
-            .decision
-            .is_none());
-        let sample = group.snapshot(true)[0].sample.unwrap();
-        assert_eq!((sample.observed, sample.mitigated), (1, 2));
-    }
-
-    #[test]
-    fn inflight_release_and_aggregate_limits_apply_after_clearance() {
-        let mut r = rule("/x", "*", "prefix");
-        r.mode = "challenge".into();
-        r.max_inflight = 1;
-        let t = Policies::compile(&config(vec![r]), None);
-        let route = t.find("GET", "/x").unwrap();
-        let guard = route.admit(visit_from(1), true, true, false, false);
-        assert!(guard.guard.is_some());
-        let limit = route
-            .admit(visit_from(2), true, true, true, false)
-            .decision
-            .unwrap();
-        assert!(!limit.challenge);
-        assert_eq!(limit.cause, Cause::Inflight);
-        drop(guard);
-        assert!(route
-            .admit(visit_from(2), true, true, true, false)
-            .guard
-            .is_some());
-    }
-
-    #[test]
-    fn fixed_table_and_time_windows_are_bounded() {
-        let mut slots = [Client::default(); 4];
-        for n in 1..=25 {
-            assert_eq!(visit(&mut slots, 5, 1, 0).burst, n);
-        }
-        let next = visit(&mut slots, 5, 1, 11);
-        assert_eq!((next.burst, next.hits), (1, 26));
-        assert_eq!(visit(&mut slots, 5, 1, 60).hits, 1);
-        for i in 2..10000 {
-            assert_eq!(visit(&mut slots, 5, i, 60).hits, 1);
-        }
-        assert_eq!(visit(&mut slots, 6, 9999, 60).hits, 1);
-    }
-
-    #[test]
-    fn multiple_workers_cannot_reserve_more_slots_than_configured() {
-        let mut r = rule("/reports", "GET", "exact");
-        r.ip_rpm = 0;
-        r.max_inflight = 3;
-        let p = Policies::compile(&config(vec![r]), None);
-        let route = p.find("GET", "/reports").unwrap();
-        let barrier = std::sync::Barrier::new(8);
-        let total = std::thread::scope(|s| {
-            let workers: Vec<_> = (0..8)
-                .map(|n| {
-                    let b = &barrier;
-                    s.spawn(move || {
-                        let result = route.admit(
-                            visit_from(n),
-                            false,
-                            true,
-                            false,
-                            false,
-                        );
-                        b.wait();
-                        u32::from(result.guard.is_some())
-                    })
-                })
-                .collect();
-            workers.into_iter().map(|w| w.join().unwrap()).sum::<u32>()
-        });
-        assert_eq!(total, 3);
-        assert_eq!(p.snapshot(false)[0].inflight_hits, 5);
-    }
-    #[test]
-    fn concurrent_workers_share_a_single_aggregate_budget() {
-        let rate = Rate::default();
-        let allowed = std::thread::scope(|s| {
-            let workers: Vec<_> = (0..8)
-                .map(|_| {
-                    s.spawn(|| (0..100).filter(|_| rate.allow(10, 127)).count())
-                })
-                .collect();
-            workers
-                .into_iter()
-                .map(|w| w.join().unwrap())
-                .sum::<usize>()
-        });
-        assert_eq!(allowed, 127);
-        assert!(!rate.allow(9, 127));
-        assert!(rate.allow(11, 127));
-    }
-
-    #[test]
-    fn stale_revisions_do_not_seed_reordered_url_baselines() {
-        let mut r = rule("/home", "GET", "exact");
-        r.min_rps = 1;
-        let p = Policies::compile(&config(vec![r]), None);
-        assert!(p.claim_bootstrap());
-        assert!(!p.claim_bootstrap());
-        let mut response = proto::CcBaselineReply {
-            url_policy_revision: 7,
-            urls: vec![proto::UrlCcBaseline {
-                rule_index: 0,
-                minutes: 6,
-                rps: 12.0,
-                latency_ms: 50.0,
-            }],
-            ..Default::default()
-        };
-        p.seed(&response);
-        assert_eq!(p.snapshot(false)[0].sample.unwrap().healthy_windows, 0);
-        response.url_policy_revision = 8;
-        p.seed(&response);
-        let sample = p.snapshot(false)[0].sample.unwrap();
-        assert_eq!(sample.baseline_rps, 12.0);
-        assert!(sample.seeded_from_logs);
     }
 }

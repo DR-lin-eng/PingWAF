@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { Plus, Trash, CaretUpDown, BracketsCurly } from '@phosphor-icons/react'
+import { CaretUpDown, BracketsCurly } from '@phosphor-icons/react'
 import { Dialog } from '@/components/ui/Dialog'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
@@ -17,14 +17,14 @@ import {
   isAllowBlockConflict,
   isModeAllowedForAction,
 } from '@/lib/ruleActionMode'
+import { FILE_EXT, WAF_FIELDS, validFilePredicate } from '@/lib/uploadRule'
+import { RuleConditions } from './RuleConditions'
 import { rulesApi, ruleKeys } from '@/api/rules'
 import { buildRulePayload, type RuleFormState } from '@/lib/ruleCache'
 import { siteKeys } from '@/api/sites'
 import { managedRulesApi, wafSettingsKeys } from '@/api/wafSettings'
 import {
   buildExpression,
-  REQUEST_FIELDS,
-  EXPRESSION_OPERATORS,
   parseExpression,
   DEFAULT_FIELD,
   type ExpressionCombinator,
@@ -145,7 +145,7 @@ export function RuleDialog({
         // the engine never had) would render as a blank select; show the raw
         // text instead so the operator sees what the server will reject.
         const offered = parsed?.conditions.every((c) =>
-          REQUEST_FIELDS.some((f) => f.value === c.field),
+          WAF_FIELDS.some((f) => f.value === c.field),
         )
         if (parsed && offered) {
           setEditor('builder')
@@ -166,7 +166,7 @@ export function RuleDialog({
         })
         setConditions(createPreset?.conditions ?? [emptyCondition()])
         setCombinator('and')
-        setEditor('builder')
+        setEditor(presetExpression ? 'raw' : 'builder')
         setRaw(presetExpression ?? '')
       }
     }
@@ -245,7 +245,12 @@ export function RuleDialog({
         setError(t('pages.waf.expressionRequired'))
         return
       }
-      if (skipRuleId && editor === 'builder' && conditions.some((condition) => !condition.value.trim())) {
+      const files = conditions.filter(c => c.field === FILE_EXT)
+      if (editor === 'builder' && files.length && (form.action !== 'block' || files.some(c => !validFilePredicate(c)))) {
+        setError(t('pages.waf.fileInvalid'))
+        return
+      }
+      if ((skipRuleId || files.length) && editor === 'builder' && conditions.some((condition) => !condition.value.trim())) {
         setError(t('pages.waf.ruleExceptionIncomplete'))
         return
       }
@@ -273,10 +278,6 @@ export function RuleDialog({
     }
     const payload = buildRulePayload(rule, form, expression)
     save.mutate(!rule && skipRuleId ? { ...payload, skip_rule_id: skipRuleId } : payload)
-  }
-
-  const updateCondition = (index: number, patch: Partial<ExpressionCondition>) => {
-    setConditions((prev) => prev.map((c, i) => (i === index ? { ...c, ...patch } : c)))
   }
 
   return (
@@ -396,130 +397,8 @@ export function RuleDialog({
               {rule?.expression}
             </p>
           ) : editor === 'builder' ? (
-            <div className="flex flex-col gap-2 rounded-lg border border-line bg-recessed/60 p-3">
-              {conditions.map((condition, index) => {
-                const field = REQUEST_FIELDS.find((f) => f.value === condition.field)
-                return (
-                  <div key={index} className="flex flex-col gap-2">
-                    <div className="grid grid-cols-1 items-start gap-2 sm:grid-cols-[minmax(0,1.2fr)_minmax(0,0.8fr)_minmax(0,1.4fr)_auto]">
-                      <Select
-                        aria-label={t('pages.waf.field')}
-                        className="h-9"
-                        value={condition.field}
-                        onChange={(e) => updateCondition(index, { field: e.target.value })}
-                        options={REQUEST_FIELDS.map((f) => ({
-                          value: f.value,
-                          label: `${t(`pages.waf.fields.${f.labelKey}`)}  ·  ${f.value}`,
-                        }))}
-                      />
-                      <Select
-                        aria-label={t('pages.waf.operator')}
-                        className="h-9"
-                        value={condition.operator}
-                        onChange={(e) =>
-                          updateCondition(index, {
-                            operator: e.target.value as ExpressionCondition['operator'],
-                          })
-                        }
-                        options={EXPRESSION_OPERATORS.map((op) => ({
-                          value: op,
-                          label: t(`pages.waf.operators.${op}`),
-                        }))}
-                      />
-                      {condition.operator === 'in' ? (
-                        <Textarea
-                          aria-label={t('pages.waf.value')}
-                          className="min-h-9 py-1.5 text-[13px]"
-                          mono
-                          rows={1}
-                          value={condition.value}
-                          placeholder={t('pages.waf.setPlaceholder')}
-                          hint={t('pages.waf.setHint')}
-                          onChange={(e) => updateCondition(index, { value: e.target.value })}
-                        />
-                      ) : field?.headerName ? (
-                        <div className="flex gap-2">
-                          <Input
-                            aria-label={t('pages.waf.headerName')}
-                            className="h-9 w-32 shrink-0"
-                            value={condition.headerName ?? ''}
-                            placeholder={t('pages.waf.headerNamePlaceholder')}
-                            required
-                            onChange={(e) =>
-                              updateCondition(index, {
-                                headerName: e.target.value,
-                              })
-                            }
-                          />
-                          <Input
-                            aria-label={t('pages.waf.value')}
-                            className="h-9 min-w-0 flex-1"
-                            value={condition.value}
-                            placeholder={field.placeholder}
-                            onChange={(e) =>
-                              updateCondition(index, { value: e.target.value })
-                            }
-                          />
-                        </div>
-                      ) : field?.choices && (!condition.value || field.choices.includes(condition.value)) ? (
-                        <Select
-                          aria-label={t('pages.waf.value')}
-                          className="h-9"
-                          value={condition.value}
-                          onChange={(e) => updateCondition(index, { value: e.target.value })}
-                          options={field.choices.map((c) => ({ value: c, label: c }))}
-                        />
-                      ) : (
-                        <Input
-                          aria-label={t('pages.waf.value')}
-                          className="h-9"
-                          value={condition.value}
-                          placeholder={field?.placeholder ?? ''}
-                          onChange={(e) => updateCondition(index, { value: e.target.value })}
-                        />
-                      )}
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        className="mt-0.5 hover:text-fg-danger sm:mt-0"
-                        aria-label={t('pages.waf.removeCondition')}
-                        disabled={conditions.length === 1}
-                        onClick={() =>
-                          setConditions((prev) => prev.filter((_, i) => i !== index))
-                        }
-                        icon={<Trash weight="duotone" className="h-4 w-4" />}
-                      />
-                    </div>
-                    {index < conditions.length - 1 && (
-                      <div className="flex items-center gap-2 pl-1">
-                        <Select
-                          aria-label={t('pages.waf.combinator')}
-                          className="h-8 w-28 text-xs"
-                          value={combinator}
-                          onChange={(e) =>
-                            setCombinator(e.target.value as ExpressionCombinator)
-                          }
-                          options={[
-                            { value: 'and', label: t('pages.waf.combinatorAnd') },
-                            { value: 'or', label: t('pages.waf.combinatorOr') },
-                          ]}
-                        />
-                        <span className="h-px flex-1 bg-line" />
-                      </div>
-                    )}
-                  </div>
-                )
-              })}
-              <Button
-                size="sm"
-                variant="secondary"
-                className="self-start"
-                icon={<Plus weight="bold" className="h-3.5 w-3.5" />}
-                onClick={() => setConditions((prev) => [...prev, emptyCondition()])}
-              >
-                {t('pages.waf.addCondition')}
-              </Button>
-            </div>
+            <RuleConditions conditions={conditions} setConditions={setConditions}
+              combinator={combinator} setCombinator={setCombinator} allowFiles={!skipRuleId} />
           ) : (
             <Textarea
               mono

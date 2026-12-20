@@ -47,6 +47,16 @@ pub(crate) const MAX_PEM_LEN: usize = 1024 * 1024;
 /// expression fails to parse, so without this check a rule looks enabled in
 /// the console while enforcing nothing.
 pub(crate) fn validate_expression(expression: &str) -> Result<(), ApiError> {
+    validate_waf_expression(expression, "")
+}
+
+/// Upload predicates run in the WAF body stage. A positive match can
+/// enforce a block or be observed with mode=monitor. It cannot grant a
+/// bypass, trigger a redirect for an upload or run in a headers-only plugin.
+pub(crate) fn validate_waf_expression(
+    expression: &str,
+    rule_action: &str,
+) -> Result<(), ApiError> {
     // Every rejection below is the same client-facing failure — this
     // expression cannot be compiled — so they all carry the specific code the
     // console renders its localised hint from. Status (`400`) and message are
@@ -71,6 +81,9 @@ pub(crate) fn validate_expression(expression: &str) -> Result<(), ApiError> {
     // The parser keeps unknown field names so the edge still loads old rows,
     // but a comparison on one is constant — never true, or always true under
     // a negated operator. Neither is what the operator wrote.
+    if parsed.uses_upload_extension() && rule_action != action::BLOCK {
+        return Err(ApiError::BadRequest("http.request.body.file_ext requires a custom WAF block action. Use monitor mode to observe.".into()).with_code(EXPRESSION_INVALID_CODE));
+    }
     let unknown = parsed.unknown_fields();
     if !unknown.is_empty() {
         return Err(ApiError::BadRequest(format!(
@@ -504,5 +517,21 @@ mod tests {
             "mtls_client_ca"
         )
         .is_err());
+    }
+
+    #[test]
+    fn uploaded_extensions_are_only_available_to_the_body_inspection_stage() {
+        let expr = r#"http.request.body.file_ext in {"jsp" "php"}"#;
+        assert!(validate_expression(expr).is_err());
+        assert!(validate_optional_expression(expr).is_err());
+        assert!(
+            check_rule_fields("uploads", expr, "allow", "monitor", 3).is_err()
+        );
+        assert!(check_rule_fields("uploads", expr, "challenge", "block", 3)
+            .is_err());
+        assert!(
+            check_rule_fields("uploads", expr, "block", "monitor", 3).is_ok()
+        );
+        assert!(check_rule_fields("uploads", expr, "block", "block", 3).is_ok());
     }
 }
