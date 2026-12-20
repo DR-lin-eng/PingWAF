@@ -1,3 +1,5 @@
+import type { DefenseNodes, HttpDefense } from './httpDefense'
+import type { RandomPathConfig } from './randomPath'
 /**
  * Wire types for the PingWAF control-plane REST API (`/api/v1`).
  *
@@ -772,6 +774,10 @@ export interface WafSettings {
   /** Body-stage inspection budget in seconds (1-30); 0/missing means 30. */
   body_stage_timeout_secs: number
   auto_ban: WafAutoBan
+  http_defense?: HttpDefense
+  http_defense_nodes?: DefenseNodes
+  random_path_cc?: RandomPathConfig
+  random_path_revision?: number
   monitor_categories: WafCategory[] | string[]
   monitor_stacks: WafStack[] | string[]
   monitor_managed_rules: string[]
@@ -790,6 +796,10 @@ export interface UpdateWafSettingsRequest {
   advanced_mode?: boolean
   body_stage_timeout_secs?: number
   auto_ban?: WafAutoBan
+  http_defense?: HttpDefense
+  http_defense_if_updated_at?: string
+  random_path_cc?: RandomPathConfig
+  random_path_if_updated_at?: string
   monitor_categories?: string[]
   monitor_stacks?: string[]
   monitor_managed_rules?: string[]

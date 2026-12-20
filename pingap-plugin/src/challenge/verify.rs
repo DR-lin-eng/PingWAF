@@ -1,6 +1,50 @@
 //! Verification endpoint. Preserve pending challenges until verification succeeds.
 
 use super::*;
+use pingwaf_agent::cache::DefenseSignal;
+
+/// A stale or foreign challenge is not evidence against its owner.
+/// Do not charge duplicate failures racing a successful consumption.
+fn failed_attempt(id: &str, pending: &Arc<PendingChallenge>, ip: &str) {
+    if !pending.client_ip.is_empty()
+        && pending.client_ip == ip
+        && peek_pending(id)
+            .is_some_and(|current| Arc::ptr_eq(&current, pending))
+    {
+        crate::waf::challenge_signal(
+            &pending.site_id,
+            ip,
+            id,
+            VERIFY_ENDPOINT,
+            "POST",
+            DefenseSignal::Failed,
+            403,
+        );
+    }
+}
+
+fn banned_verifier(session: &Session, ctx: &mut Ctx) -> Option<HttpResponse> {
+    let host = get_host(session.req_header())?;
+    let agent = PingWafAgent::instance()?;
+    let site = agent.get_rules_for_domain(&host)?;
+    let (policy, observe) = site.http_defense()?;
+    if observe || (policy.challenge.is_none() && policy.directory.is_none()) {
+        return None;
+    }
+    if let Some(trust) = site_proxy_trust(&host)
+        && let Some(ip) = resolve_client_ip_with_trust(session, &trust)
+    {
+        ctx.conn.client_ip = Some(ip);
+    }
+    let ip = ensure_client_ip(session, ctx).to_string();
+    if !agent.rule_cache.has_defense_ban(&site.site_id, &ip) {
+        return None;
+    }
+    let id = ctx.state.request_id.get_or_insert_with(generate_request_id);
+    let response = block_page(id, "IP temporarily blocked by WAF defense");
+    crate::waf::emit_challenge_access(session, ctx, &host, &ip, &response);
+    Some(response)
+}
 
 /// Restricts a client-supplied redirect target to a same-origin absolute
 /// path. Anything that does not start with a single solidus (including
@@ -58,6 +102,9 @@ impl ChallengePlugin {
         session: &mut Session,
         ctx: &mut Ctx,
     ) -> pingora::Result<RequestPluginResult> {
+        if let Some(response) = banned_verifier(session, ctx) {
+            return Ok(RequestPluginResult::Respond(response));
+        }
         let mut buf = BytesMut::with_capacity(4096);
         while let Some(chunk) = session.read_request_body().await? {
             // Never parse a cut prefix as a complete submission.
@@ -192,6 +239,7 @@ impl ChallengePlugin {
                 "challenge submission context does not match the issued challenge"
             );
             note_verification(&guard_key, limits.adaptive, false, now);
+            failed_attempt(&request_id, &pending, &actual_ip);
             return Ok(RequestPluginResult::Respond(block_page(
                 &request_id,
                 reason,
@@ -220,13 +268,6 @@ impl ChallengePlugin {
             // changed since.
             pending.difficulty,
         );
-        note_verification(
-            &guard_key,
-            limits.adaptive,
-            matches!(result, VerifyResult::Success { .. }),
-            now,
-        );
-
         match result {
             VerifyResult::Success {
                 cookie_value,
@@ -240,6 +281,16 @@ impl ChallengePlugin {
                         "challenge expired or unknown, please retry",
                     )));
                 }
+                note_verification(&guard_key, limits.adaptive, true, now);
+                crate::waf::challenge_signal(
+                    &pending.site_id,
+                    &actual_ip,
+                    &request_id,
+                    VERIFY_ENDPOINT,
+                    "POST",
+                    DefenseSignal::Solved,
+                    200,
+                );
                 let set_cookie = format!(
                     "{}={}; {}",
                     self.cookie_name, cookie_value, cookie_attributes
@@ -274,6 +325,8 @@ impl ChallengePlugin {
                 Ok(RequestPluginResult::Respond(builder.no_store().finish()))
             },
             VerifyResult::Failed { reason } => {
+                note_verification(&guard_key, limits.adaptive, false, now);
+                failed_attempt(&request_id, &pending, &actual_ip);
                 warn!(request_id = %request_id, reason = %reason, "challenge verification failed");
                 Ok(RequestPluginResult::Respond(block_page(
                     &request_id,

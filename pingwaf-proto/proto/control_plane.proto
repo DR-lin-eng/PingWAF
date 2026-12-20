@@ -299,6 +299,9 @@ message SiteStatus {
   repeated UrlCcStatus url_cc = 16;
   // Report even when an old-format fallback contains no enabled rules.
   bool url_admission_supported = 17;
+  bool http_defense_supported = 18;
+  bool random_path_supported = 19;
+  RandomPathStatus random_path = 20;
 }
 
 // Last completed sampling window at this edge. Counters contain no addresses.
@@ -1009,6 +1012,116 @@ message WafConfig {
   // scoped exception as an unconditional WAF allow.
   repeated WafRuleException rule_exceptions = 47;
   string crs_mode = 48; // empty/off, monitor, block
+  // Optional controls are never translated into broader legacy rules.
+  HttpDefense http_defense = 49;
+  // Independently governed by the site's CC switch. Kept outside the
+  // existing JSON-serialized HttpDefense so older readers keep their rules.
+  RandomPathPolicy random_path_cc = 50;
+}
+
+// Each module is independent. Missing means off. The WAF and observation
+// switches can only lower the effective mode of a module.
+message HttpDefense {
+  HttpRequestFilter requests = 1;
+  HttpHeaderFilter headers = 2;
+  ChallengeAbuse challenge = 3;
+  DirectoryScan directory = 4;
+  ErrorShield errors = 5;
+}
+
+message HttpRequestFilter {
+  string mode = 1;
+  string method_policy = 2;  // allow or deny
+  repeated string methods = 3;
+  repeated string content_types = 4; // optional allow list for POST, PUT, PATCH
+}
+
+message HttpHeaderFilter {
+  string mode = 1;
+  repeated HttpHeaderRule rules = 2;
+}
+
+message HttpHeaderRule {
+  string name = 1;
+  string operator = 2; // present, missing, equals, contains, prefix
+  string value = 3;
+}
+
+message ChallengeAbuse {
+  string mode = 1;
+  uint32 window_secs = 2;
+  uint32 threshold = 3; // failed submissions for a live challenge
+  uint32 duration_secs = 4;
+  uint32 unanswered_threshold = 5; // optional repeated issuance, 0 disables
+}
+
+message DirectoryScan {
+  string mode = 1;
+  uint32 window_secs = 2;
+  uint32 threshold = 3;
+  uint32 duration_secs = 4;
+  uint32 distinct_paths = 5;
+  bool ignore_static = 6;
+  repeated string exclude_prefixes = 7;
+}
+
+message ErrorShield {
+  string mode = 1;
+  bool include_success = 2;
+}
+
+// Admission for previously unseen GET/HEAD paths, shared by site aliases.
+message RandomPathConfig {
+  string mode = 1;          // off, monitor, block
+  uint32 min_rps = 2;       // new paths/second needed to consider escalation
+  uint32 new_percent = 3;
+  uint32 min_sources = 4;
+  uint32 max_rps = 5;       // new-path origin requests/s per edge
+  uint32 max_inflight = 6;  // until final origin headers or cancellation
+  uint32 latency_ms = 7;
+  bool challenge_browsers = 8;
+  repeated string normal_paths = 9;
+}
+
+message RandomPathPolicy {
+  RandomPathConfig config = 1;
+  int64 revision = 2;
+}
+
+// No host, source, request path, query or examples in heartbeats.
+message RandomPathStatus {
+  int64 revision = 1;
+  bool observe = 2;
+  uint32 level = 3;
+  uint32 last_level = 4;
+  int64 last_pressure_at = 5;
+  uint32 signal_flags = 6;
+  uint32 last_signal_flags = 7;
+  uint32 new_rps = 8;
+  uint32 new_percent = 9;
+  uint32 distinct_percent = 10;
+  uint32 random_percent = 11;
+  uint32 sources = 12;
+  uint32 cache_miss_percent = 13;
+  uint32 slow_percent = 14;
+  uint32 error_percent = 15;
+  uint32 missing_percent = 16;
+  uint32 inflight = 17;
+  uint32 known_paths = 18;
+  uint64 attempts = 19;
+  uint64 admitted = 20;
+  uint64 challenged = 21;
+  uint64 throttled = 22;
+  uint64 observed = 23;
+  uint64 cache_hits = 24;
+  uint64 known_requests = 25;
+  uint64 excluded = 26;
+  uint32 baseline_rps = 27;
+  uint64 cache_misses = 28;
+  uint64 window_cache_lookups = 29;
+  uint32 last_new_rps = 30;
+  uint32 last_sources = 31;
+  uint32 last_distinct_percent = 32;
 }
 
 message WafAutoBan {

@@ -11,6 +11,7 @@ import {
   Pulse,
   ShieldCheck,
   Sliders,
+  Funnel,
   Timer,
   Warning,
 } from '@phosphor-icons/react'
@@ -37,6 +38,7 @@ import { CustomRulesPanel } from './CustomRulesPanel'
 import { MitigationPanel } from './MitigationPanel'
 import { PathExceptionsPanel } from './PathExceptionsPanel'
 import { WafAutoBanCard } from './WafAutoBanCard'
+import { HttpDefensePanel } from './http-defense/HttpDefensePanel'
 import {
   BODY_STAGE_TIMEOUT_DEFAULT,
   BODY_STAGE_TIMEOUT_MAX,
@@ -58,7 +60,7 @@ function SectionHeading({ title, hint }: { title: string; hint?: string }) {
 }
 
 /**
- * Web protection for one site, organised as six entries (UX-09):
+ * Web protection for one site, organised by function (UX-09):
  *
  * - **Overview** — the live posture card, the site-wide enforcement-mode
  *   switch (the downgrade path carries a confirmation) and the recent
@@ -111,6 +113,7 @@ export function ProtectionPage() {
     queryKey: wafSettingsKeys.settings(siteId),
     queryFn: () => wafSettingsApi.get(siteId),
     enabled: Boolean(siteId),
+    refetchInterval: tab === 'http' ? 30_000 : false,
   })
   const settings = settingsQuery.data
   const updateSettings = useWafSettingsMutation(siteId)
@@ -125,6 +128,7 @@ export function ProtectionPage() {
     // The overview reuses the site-detail "Overview" label.
     overview: t('pages.siteDetail.overview'),
     engine: `${t('pages.protection.engineTitle')} · ${t('pages.protection.detectionTitle')}`,
+    http: t('httpDefense.title'),
     managed: t('pages.protection.tabManaged'),
     custom: t('pages.protection.tabCustom'),
     paths: t('pages.protection.tabPaths'),
@@ -171,7 +175,7 @@ export function ProtectionPage() {
 
       {/* Sticky so the entry points stay reachable while a long rule list
           scrolls; the wrapper scrolls horizontally on narrow screens because
-          six labels do not fit a phone. The Tabs component already renders
+          the tab labels do not fit a phone. The Tabs component already renders
           real `role="tab"` buttons, so keyboard focus/activation is native. */}
       <Tabs
         variant="pill"
@@ -188,6 +192,11 @@ export function ProtectionPage() {
             value: 'engine',
             label: tabLabels.engine,
             icon: <Lightning weight="duotone" className="h-4 w-4" />,
+          },
+          {
+            value: 'http',
+            label: tabLabels.http,
+            icon: <Funnel weight="duotone" className="h-4 w-4" />,
           },
           {
             value: 'managed',
@@ -387,6 +396,22 @@ export function ProtectionPage() {
               <ObservationModeCard />
             </div>
           </section>
+        </div>
+      )}
+
+      {tab === 'http' && (
+        <div role="tabpanel" aria-label={tabLabels.http}>
+          {settingsQuery.isLoading ? <SkeletonCard /> : settingsQuery.isError ? (
+            <ErrorState error={settingsQuery.error} onRetry={() => void settingsQuery.refetch()} />
+          ) : settings ? (
+            <HttpDefensePanel
+              key={siteId}
+              settings={settings}
+              canWrite={canWrite}
+              pending={updateSettings.isPending}
+              onSave={(payload, saved) => updateSettings.mutate(payload, { onSuccess: saved })}
+            />
+          ) : null}
         </div>
       )}
 

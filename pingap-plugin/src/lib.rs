@@ -252,6 +252,7 @@ pub(crate) mod cache;
 mod challenge;
 mod combined_auth;
 mod compression;
+mod content_encoding;
 mod cors;
 mod csrf;
 mod directory;

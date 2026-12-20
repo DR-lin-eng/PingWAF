@@ -438,7 +438,8 @@ impl RuleCache {
             Ok(blocked) => {
                 let mut loaded = 0;
                 for entry in blocked {
-                    if !entry.is_expired() {
+                    if !entry.is_expired() && self.defense_block_active(&entry)
+                    {
                         let key = format!("{}:{}", entry.site_id, entry.ip);
                         self.index_insert(&entry.site_id, &key, &entry);
                         self.blocked_ips.insert(key, entry);

@@ -1,4 +1,5 @@
 import { apiClient } from './client'
+import type { RandomPathReport } from './randomPath'
 import type { AdaptiveReport, ChallengeConfig, HotPath, UpdateChallengeRequest, UrlCcReport } from './types'
 
 /**
@@ -15,6 +16,9 @@ export const challengeApi = {
 
   status: (siteId: string) =>
     apiClient.get<AdaptiveReport[]>('/sites/' + siteId + '/challenge/status'),
+
+  randomPathStatus: (siteId: string) =>
+    apiClient.get<RandomPathReport[]>('/sites/' + siteId + '/challenge/random-path-status'),
 
   urlStatus: (siteId: string) =>
     apiClient.get<UrlCcReport[]>('/sites/' + siteId + '/challenge/url-status'),

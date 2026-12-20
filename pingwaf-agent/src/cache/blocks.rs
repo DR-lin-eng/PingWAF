@@ -84,7 +84,7 @@ impl RuleCache {
                 drop(entry);
                 self.blocked_ips.remove(key.as_str());
                 self.index_remove_key(key.as_str());
-            } else {
+            } else if self.defense_block_active(&entry) {
                 return Some(extract(&entry));
             }
         }
@@ -103,7 +103,7 @@ impl RuleCache {
                         drop(entry);
                         self.blocked_ips.remove(key.as_str());
                         self.index_remove_key(key.as_str());
-                    } else {
+                    } else if self.defense_block_active(&entry) {
                         return Some(extract(&entry));
                     }
                 }
@@ -188,6 +188,7 @@ impl RuleCache {
         });
 
         let entry = BlockedIpEntry {
+            defense: None,
             ip: ip.to_string(),
             site_id: site_id.to_string(),
             reason: reason.to_string(),
@@ -245,6 +246,7 @@ impl RuleCache {
             policy.threshold, policy.window_secs, policy.duration_secs,
         );
         slot.insert(BlockedIpEntry {
+            defense: None,
             ip: ip.clone(),
             site_id: site_id.to_string(),
             reason: format!("waf: {rule} ({detail})"),
@@ -274,12 +276,22 @@ impl RuleCache {
 
     /// Unblock an IP for a site.
     pub fn unblock_ip(&self, site_id: &str, ip: &str) {
+        let canonical = ip.parse().ok().map(normalize_mapped);
+        if let Some(addr) = canonical {
+            self.defense_counters.forget(site_id, addr);
+        }
         let key = format!("{}:{}", site_id, ip);
         let mut counters = self.waf_auto_ban_counters.lock().ok();
         if let (Some(counters), Ok(addr)) = (counters.as_mut(), ip.parse()) {
             counters.forget(&format!("{site_id}:{}", normalize_mapped(addr)));
         }
-        let removed = self.blocked_ips.remove(&key).is_some();
+        let mut removed = self.blocked_ips.remove(&key).is_some();
+        if let Some(addr) = canonical {
+            let canonical_key = format!("{site_id}:{addr}");
+            if canonical_key != key {
+                removed |= self.blocked_ips.remove(&canonical_key).is_some();
+            }
+        }
         self.index_remove_key(&key);
         if removed {
             info!(site_id = %site_id, ip = %ip, "Unblocked IP");
@@ -335,6 +347,7 @@ impl RuleCache {
     /// the site itself is deleted: its entries would otherwise linger until
     /// their expiry (and be re-loaded from disk on restart).
     pub fn clear_site_blocks(&self, site_id: &str) -> usize {
+        self.defense_counters.clear_site(site_id, None);
         let mut counters = self.waf_auto_ban_counters.lock().ok();
         if let Some(counters) = counters.as_mut() {
             counters.clear_site(site_id);
@@ -385,7 +398,7 @@ impl RuleCache {
     /// a crash may lose the most recent few seconds of blocks, which is
     /// acceptable — blocks are transient defense state, re-propagated by the
     /// control plane on restart.
-    fn mark_blocked_dirty(&self) {
+    pub(super) fn mark_blocked_dirty(&self) {
         self.blocked_dirty.store(true, Ordering::Release);
     }
 

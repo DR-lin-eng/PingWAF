@@ -10,6 +10,7 @@ import {
   Warning,
 } from '@phosphor-icons/react'
 import { UrlCcPanel } from './UrlCcPanel'
+import { RandomPathPanel } from './random-path/RandomPathPanel'
 import { AdaptiveCcPanel } from './AdaptiveCcPanel'
 import { validAdaptive } from './adaptive'
 import { Card, CardBody, CardHeader } from '@/components/ui/Card'
@@ -441,6 +442,7 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
             </CardBody>
           </Card>
 
+          {serverConfig && <RandomPathPanel key={siteId} siteId={siteId} ccEnabled={serverConfig.enabled} canWrite={canWrite} />}
           {serverConfig && <UrlCcPanel siteId={siteId} saved={serverConfig} canWrite={canWrite} />}
           <AdaptiveCcPanel siteId={siteId} config={config} patch={patch} canWrite={canWrite}
             urlAdaptive={!!serverConfig?.url_cc_rules?.some(rule => rule.enabled && rule.min_rps > 0)} />

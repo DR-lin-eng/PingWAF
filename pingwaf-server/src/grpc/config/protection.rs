@@ -194,6 +194,14 @@ pub(super) fn waf_config_to_proto(
     let enabled = waf_enabled;
 
     WafConfig {
+        random_path_cc: settings.and_then(|row| {
+            crate::api::waf_settings::read_random_path(&row.auto_ban)
+        }),
+        http_defense: settings
+            .and_then(|row| {
+                crate::api::waf_settings::read_http_defense(&row.auto_ban)
+            })
+            .filter(|value| *value != pingwaf_proto::HttpDefense::default()),
         auto_ban: Some(
             settings
                 .map(|row| {

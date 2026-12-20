@@ -98,6 +98,20 @@ impl Request<'_> {
             return Some(result);
         }
 
+        // Use the original header map, before the Basic gate strips a
+        // verified credential. No allow match can waive authentication.
+        if !self.skips("waf")
+            && let Some(policy) = &site.http_defense
+            && let Some(response) = policy.filter(
+                &self.site_id,
+                &self.request_id,
+                &self.data,
+                &session.req_header().headers,
+            )
+        {
+            return Some(self.respond(response, session, ctx));
+        }
+
         let gate = site.basic_auth.as_ref();
         // Only explicit trust exempts the site gate. A Basic-auth IP/geo
         // decision has its own path scope, independent of the site's.

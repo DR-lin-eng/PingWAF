@@ -7,6 +7,7 @@ use super::*;
 mod admission;
 mod authorize;
 mod inspection;
+pub(super) mod random_path;
 
 pub(super) struct Request<'a> {
     plugin: &'a WafPlugin,
@@ -255,6 +256,25 @@ impl<'a> Request<'a> {
                     && !self.skips("rate_limit")
             })
             .and_then(|policy| policy.select(&self.data))
+    }
+
+    pub(super) fn track_defense(&self, ctx: &mut Ctx) {
+        if let Some(site) = &self.context
+            && let Some(policy) = &site.http_defense
+            && !self.skips("waf")
+        {
+            let skip_scan = self.skips("rate_limit")
+                || self
+                    .node_exception(site)
+                    .is_some_and(traffic::Exception::skips_cc);
+            policy.response_plan(
+                &self.site_id,
+                &self.request_id,
+                &self.data,
+                ctx,
+                skip_scan,
+            );
+        }
     }
 
     fn original_url(&self) -> Cow<'_, str> {

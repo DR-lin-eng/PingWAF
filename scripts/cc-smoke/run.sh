@@ -30,4 +30,9 @@ if [[ -n "${PINGWAF_BASE_BIN:-}" ]]; then
     docker cp "$PINGWAF_BASE_BIN" "$app:/test/baseline"
 fi
 docker cp scripts/cc-smoke/. "$app:/test/"
-docker exec "$app" python3 -Bu suite.py
+case "${PINGWAF_SMOKE_SUITE:-all}" in
+    all) docker exec "$app" python3 -Bu suite.py ;;
+    http) docker exec "$app" python3 -Bu http_defense.py ;;
+    random-path) docker exec "$app" python3 -Bu random_path.py ;;
+    *) echo "Expected PINGWAF_SMOKE_SUITE=all, http or random-path" >&2; exit 2 ;;
+esac

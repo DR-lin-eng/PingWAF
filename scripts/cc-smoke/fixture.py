@@ -51,6 +51,9 @@ class Origin(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     hits = Counter()
     lock = threading.Lock()
+    # The isolated random-path fixture holds two origin responses to
+    # exercise admission before the third origin connection can be made.
+    release_paths = threading.Event()
 
     def log_message(self, *args):
         pass
@@ -73,15 +76,23 @@ class Origin(BaseHTTPRequestHandler):
                     return
         with self.lock:
             self.hits[path] += 1
-        status = {"/errors/401": 401, "/errors/404": 404, "/errors/500": 500}.get(path, 200)
+        if path.startswith("/rp-slow/"):
+            self.release_paths.wait(timeout=4)
+        if path.startswith("/diagnostics/"):
+            from diagnostics import respond
+            return respond(self, path)
+        status = 404 if path.startswith("/missing/") else {
+            "/errors/401": 401, "/errors/404": 404, "/errors/500": 500,
+        }.get(path, 200)
         data = b"from-test-origin"
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        cache = "public, max-age=120" if path.startswith("/rp-cache/") else "no-store"
+        self.send_header("Cache-Control", cache)
         self.end_headers()
         self.wfile.write(data)
 
-    do_GET = do_POST = do_PUT = serve
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = serve
 
 
 def start_origin():

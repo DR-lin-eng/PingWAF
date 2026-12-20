@@ -5,7 +5,7 @@ use axum::extract::{Path, State};
 use axum::routing::get;
 use axum::Json;
 use axum::Router;
-use pingwaf_proto::WafAutoBan;
+use pingwaf_proto::{HttpDefense, RandomPathConfig, WafAutoBan};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -18,12 +18,9 @@ use crate::auth::AuthUser;
 use crate::grpc::notify_config_changed;
 use crate::models::waf_settings;
 
-pub(crate) fn read_auto_ban(value: &serde_json::Value) -> WafAutoBan {
-    serde_json::from_value::<WafAutoBan>(value.clone())
-        .ok()
-        .filter(WafAutoBan::is_valid)
-        .unwrap_or(WafAutoBan::RECOMMENDED)
-}
+mod policy;
+use policy::merge_policy;
+pub(crate) use policy::{read_auto_ban, read_http_defense, read_random_path};
 
 /// Attack categories a site can downgrade to monitor-only. Must stay in sync
 /// with `CategorySet::parse_name` in `pingwaf-waf`.
@@ -101,6 +98,10 @@ pub struct UpdateWafSettingsRequest {
     #[serde(default)]
     pub body_stage_timeout_secs: Option<i32>,
     pub auto_ban: Option<WafAutoBan>,
+    pub http_defense: Option<HttpDefense>,
+    pub random_path_cc: Option<RandomPathConfig>,
+    pub random_path_if_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub http_defense_if_updated_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Dashboard-facing view of a `waf_settings` row.
@@ -123,14 +124,25 @@ pub struct WafSettingsResponse {
     /// it (1-30). Defaults to 30.
     pub body_stage_timeout_secs: i32,
     pub auto_ban: WafAutoBan,
+    pub http_defense: HttpDefense,
+    pub random_path_cc: RandomPathConfig,
+    pub random_path_revision: i64,
+    pub http_defense_nodes: crate::grpc::cache_status::DefenseNodes,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl From<waf_settings::Model> for WafSettingsResponse {
     fn from(row: waf_settings::Model) -> Self {
+        let random = read_random_path(&row.auto_ban).unwrap_or_default();
         Self {
+            random_path_cc: random
+                .config
+                .unwrap_or_else(RandomPathConfig::disabled),
+            random_path_revision: random.revision,
             auto_ban: read_auto_ban(&row.auto_ban),
+            http_defense: read_http_defense(&row.auto_ban).unwrap_or_default(),
+            http_defense_nodes: Default::default(),
             waf_enabled: row.waf_enabled,
             mode: row.mode,
             paranoia_level: row.paranoia_level,
@@ -206,7 +218,9 @@ async fn get_waf_settings(
     load_site_read(&state.db, id, &current).await?;
 
     let row = find_or_create(&state, id).await?;
-    Ok(Json(row.into()))
+    let mut result = WafSettingsResponse::from(row);
+    result.http_defense_nodes = state.cache_status.defense_nodes(id).await;
+    Ok(Json(result))
 }
 
 /// `PUT /api/v1/sites/{site_id}/waf/settings`
@@ -222,6 +236,27 @@ async fn update_waf_settings(
     load_site_write(&state.db, id, &current).await?;
 
     let row = find_or_create(&state, id).await?;
+    let policy_change = payload.http_defense.is_some()
+        || payload.auto_ban.is_some()
+        || payload.random_path_cc.is_some();
+    if matches!((payload.http_defense_if_updated_at,payload.random_path_if_updated_at), (Some(a),Some(b)) if a!=b)
+    {
+        return Err(ApiError::Conflict(
+            "WAF settings revisions disagree".into(),
+        ));
+    }
+    if let Some(config) = &payload.random_path_cc {
+        config
+            .validate()
+            .map_err(|e| ApiError::BadRequest(e.into()))?;
+    }
+    // Concurrent partial updates of the shared JSON column must never
+    // overwrite one another, even when the old auto-ban editor omits a revision.
+    let revision = payload
+        .http_defense_if_updated_at
+        .or(payload.random_path_if_updated_at)
+        .or_else(|| policy_change.then_some(row.updated_at));
+    let stored_policy = policy_change.then(|| row.auto_ban.clone());
     let mut active: waf_settings::ActiveModel = row.into();
 
     if let Some(waf_enabled) = payload.waf_enabled {
@@ -263,6 +298,11 @@ async fn update_waf_settings(
         active.body_stage_timeout_secs =
             Set(validate_body_stage_timeout_secs(secs)?);
     }
+    if let Some(defense) = &payload.http_defense {
+        defense
+            .validate()
+            .map_err(|e| ApiError::BadRequest(e.into()))?;
+    }
     if let Some(policy) = payload.auto_ban {
         if !policy.is_valid() {
             return Err(ApiError::BadRequest(
@@ -275,18 +315,43 @@ async fn update_waf_settings(
             &crate::api::capabilities::auto_ban_requirements(&policy),
         )
         .await?;
-        active.auto_ban = Set(serde_json::json!(policy));
+    }
+    if let Some(stored) = stored_policy {
+        let mut merged =
+            merge_policy(stored, payload.auto_ban, payload.http_defense);
+        if let Some(config) = payload.random_path_cc {
+            policy::write_random_path(&mut merged, config);
+        }
+        active.auto_ban = Set(merged);
     }
     // An update whose every field stays unchanged is silently dropped by
     // SeaORM; touching updated_at guarantees the row round-trips.
     active.updated_at = Set(chrono::Utc::now());
 
-    let updated = active.update(&state.db).await?;
+    let updated = if let Some(expected) = revision {
+        waf_settings::Entity::update_many()
+            .set(active)
+            .filter(waf_settings::Column::SiteId.eq(id))
+            .filter(waf_settings::Column::UpdatedAt.eq(expected))
+            .exec_with_returning(&state.db)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                ApiError::Conflict(
+                    "WAF settings changed. Refresh before saving.".into(),
+                )
+            })?
+    } else {
+        active.update(&state.db).await?
+    };
     tracing::info!(site_id = %id, "waf settings updated");
     touch_site(&state, id).await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
-    Ok(Json(updated.into()))
+    let mut result = WafSettingsResponse::from(updated);
+    result.http_defense_nodes = state.cache_status.defense_nodes(id).await;
+    Ok(Json(result))
 }
 
 /* ── Effective posture ────────────────────────────────────────────── */
@@ -601,193 +666,4 @@ async fn find_or_create(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::api::error::ApiError;
-
-    #[test]
-    fn normalise_list_trims_lowercases_and_deduplicates() {
-        let out = normalise_list(
-            &[" SQLI ".into(), "sqli".into(), "SSTI".into(), "".into()],
-            &CATEGORIES,
-            "monitor_categories",
-        )
-        .unwrap();
-        assert_eq!(out, vec!["sqli", "ssti"]);
-    }
-
-    #[test]
-    fn normalise_rule_ids_keeps_case_and_validates() {
-        let out = normalise_rule_ids(
-            &[" PINGWAF-1010 ".into(), "PINGWAF-1010".into()],
-            "monitor_managed_rules",
-        )
-        .unwrap();
-        assert_eq!(out, vec!["PINGWAF-1010"]);
-
-        let err = normalise_rule_ids(
-            &["PINGWAF-9999".into()],
-            "monitor_managed_rules",
-        )
-        .unwrap_err();
-        assert!(matches!(err, ApiError::BadRequest(_)));
-        assert!(err.to_string().contains("PINGWAF-9999"));
-    }
-
-    #[test]
-    fn normalise_list_rejects_unknown_values() {
-        let err = normalise_list(
-            &["sqli".into(), "bogus".into()],
-            &CATEGORIES,
-            "monitor_categories",
-        )
-        .unwrap_err();
-        assert!(matches!(err, ApiError::BadRequest(_)));
-        assert!(err.to_string().contains("bogus"));
-    }
-
-    #[test]
-    fn normalise_mode_trims_and_validates() {
-        assert_eq!(normalise_mode(" Block ").unwrap(), "block");
-        assert_eq!(normalise_mode("MONITOR").unwrap(), "monitor");
-        assert_eq!(normalise_mode("off").unwrap(), "off");
-
-        let err = normalise_mode("bogus").unwrap_err();
-        assert!(matches!(err, ApiError::BadRequest(_)));
-        assert!(err.to_string().contains("bogus"));
-        // D25: the rejection names every legal value so a caller can fix the
-        // request without reading the source.
-        assert!(err.to_string().contains("off|monitor|block"), "{err}");
-    }
-
-    #[test]
-    fn enforce_is_rejected_with_the_legal_enum() {
-        // `enforce` is what the console copy calls the blocking mode; it was
-        // never an API value. The 400 must say which value does the job.
-        let err = normalise_mode("enforce").unwrap_err();
-        assert!(matches!(err, ApiError::BadRequest(_)));
-        let message = err.to_string();
-        assert!(message.contains("off|monitor|block"), "{message}");
-        assert!(message.contains("use 'block'"), "{message}");
-    }
-
-    fn row_with_timeout(secs: i32) -> waf_settings::Model {
-        waf_settings::Model {
-            id: Uuid::new_v4(),
-            site_id: Uuid::new_v4(),
-            waf_enabled: true,
-            mode: crate::models::mode::MONITOR.to_string(),
-            paranoia_level: 2,
-            advanced_mode: false,
-            monitor_categories: Vec::new(),
-            monitor_stacks: Vec::new(),
-            monitor_managed_rules: Vec::new(),
-            body_stage_timeout_secs: secs,
-            auto_ban: serde_json::json!(WafAutoBan::RECOMMENDED),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-        }
-    }
-
-    #[test]
-    fn body_stage_timeout_defaults_to_30() {
-        // A row that predates the column (0 after a hand-rolled read) and a
-        // lazily created row both report the data-plane default.
-        assert_eq!(
-            clamp_body_stage_timeout_secs(0),
-            DEFAULT_BODY_STAGE_TIMEOUT_SECS
-        );
-        assert_eq!(DEFAULT_BODY_STAGE_TIMEOUT_SECS, 30);
-        let response = WafSettingsResponse::from(row_with_timeout(0));
-        assert_eq!(response.body_stage_timeout_secs, 30);
-    }
-
-    #[test]
-    fn body_stage_timeout_zero_resets_to_the_default() {
-        // H2: `0` is the documented "unset / reset to the default" input in the
-        // proto comment, the dashboard and the API. Sending it must be a 200
-        // that reports (and stores) 30, not a 400 that contradicts the docs.
-        assert_eq!(
-            validate_body_stage_timeout_secs(0).unwrap(),
-            DEFAULT_BODY_STAGE_TIMEOUT_SECS
-        );
-        assert_eq!(validate_body_stage_timeout_secs(0).unwrap(), 30);
-        // A row that carries the normalised 0 reports the default too.
-        assert_eq!(
-            WafSettingsResponse::from(row_with_timeout(
-                validate_body_stage_timeout_secs(0).unwrap()
-            ))
-            .body_stage_timeout_secs,
-            30
-        );
-    }
-
-    #[test]
-    fn body_stage_timeout_accepts_the_documented_range() {
-        // Both in-range ends (1 and 30) are legal and stored verbatim.
-        assert_eq!(validate_body_stage_timeout_secs(1).unwrap(), 1);
-        assert_eq!(validate_body_stage_timeout_secs(30).unwrap(), 30);
-        assert_eq!(
-            WafSettingsResponse::from(row_with_timeout(1))
-                .body_stage_timeout_secs,
-            1
-        );
-        assert_eq!(
-            WafSettingsResponse::from(row_with_timeout(30))
-                .body_stage_timeout_secs,
-            30
-        );
-    }
-
-    #[test]
-    fn body_stage_timeout_rejects_values_outside_the_range() {
-        // Only `0..=30` is accepted; `31`/`-1` (and anything wilder) is a 400.
-        for bad in [31, -1, -30, i32::MIN, i32::MAX] {
-            let err = validate_body_stage_timeout_secs(bad).unwrap_err();
-            assert!(
-                matches!(err, ApiError::BadRequest(_)),
-                "{bad} must be a bad request, got {err:?}"
-            );
-            let message = err.to_string();
-            assert!(message.contains("between 0 and 30"), "{bad}: {message}");
-            assert!(
-                message.contains("0 resets to the default"),
-                "{bad}: {message}"
-            );
-        }
-    }
-
-    #[test]
-    fn body_stage_timeout_response_clamps_out_of_band_rows() {
-        // The column is bounded by the API, but a row edited behind its back
-        // must not report a window the data plane would never run with.
-        assert_eq!(
-            WafSettingsResponse::from(row_with_timeout(31))
-                .body_stage_timeout_secs,
-            30
-        );
-        assert_eq!(
-            WafSettingsResponse::from(row_with_timeout(-1))
-                .body_stage_timeout_secs,
-            30
-        );
-    }
-
-    #[test]
-    fn the_whitelists_cover_every_engine_name() {
-        // Every whitelisted name must be parseable by the engine, so a value
-        // accepted by the API is never silently ignored by the data plane.
-        for name in CATEGORIES {
-            assert!(
-                pingwaf_waf::CategorySet::parse_name(name).is_some(),
-                "{name} not parseable by CategorySet"
-            );
-        }
-        for name in STACKS {
-            assert!(
-                pingwaf_waf::StackSet::parse_name(name).is_some(),
-                "{name} not parseable by StackSet"
-            );
-        }
-    }
-}
+mod tests;

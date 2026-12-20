@@ -1,6 +1,7 @@
 //! Challenge issuance, verification budgets and pressure-based difficulty.
 
 use super::*;
+use pingwaf_agent::cache::DefenseSignal;
 
 static LAST_PRESSURE_SWEEP: AtomicU64 = AtomicU64::new(0);
 
@@ -154,6 +155,7 @@ fn site_mint_config(host: &str) -> Option<(ChallengeLimits, u32)> {
 
 /// Everything one challenge mint needs from the caller.
 pub(crate) struct MintRequest<'a> {
+    pub(crate) method: &'a str,
     /// Request id the page is built with (and the pending entry is keyed by).
     pub(crate) request_id: &'a str,
     /// Path (and query) the visitor is redirected to after solving.
@@ -219,10 +221,19 @@ pub(crate) fn mint_challenge(request: MintRequest<'_>) -> MintOutcome {
                 site = %request.site_id,
                 "challenge issuance rate limit exceeded"
             );
+            let duration = crate::waf::challenge_signal(
+                request.site_id,
+                request.client_ip,
+                request.request_id,
+                request.original_url,
+                request.method,
+                DefenseSignal::IssueLimited,
+                429,
+            );
             return MintOutcome::RateLimited(rate_limit_page(
                 request.request_id,
                 "too many challenges issued to this client; retry shortly",
-                LIMIT_WINDOW_SECS as u64,
+                duration.map(u64::from).unwrap_or(LIMIT_WINDOW_SECS as u64),
             ));
         },
         LimitDecision::Saturated => {
@@ -255,6 +266,24 @@ pub(crate) fn mint_challenge(request: MintRequest<'_>) -> MintOutcome {
     );
     if response.status == StatusCode::TOO_MANY_REQUESTS {
         MintOutcome::RateLimited(response)
+    } else if let Some(seconds) = crate::waf::challenge_signal(
+        request.site_id,
+        request.client_ip,
+        request.request_id,
+        request.original_url,
+        request.method,
+        DefenseSignal::Issued,
+        503,
+    ) {
+        // This page was never delivered. Release its pending slot and bytes.
+        if let Some(pending) = peek_pending(request.request_id) {
+            consume_pending(request.request_id, &pending);
+        }
+        MintOutcome::RateLimited(rate_limit_page(
+            request.request_id,
+            "Too many unanswered challenges",
+            seconds.into(),
+        ))
     } else {
         MintOutcome::Challenge(response)
     }

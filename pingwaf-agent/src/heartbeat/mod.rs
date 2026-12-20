@@ -125,6 +125,13 @@ impl MetricsCollector {
         }
     }
 
+    /// A post-cache policy rejected a request already counted by the
+    /// early WAF stage. Only the mitigation counter is still outstanding.
+    #[inline]
+    pub fn record_late_block(&self) {
+        self.blocked_requests_total.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Track active connection count changes.
     #[inline]
     pub fn record_connection(&self, delta: i64) {

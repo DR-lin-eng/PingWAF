@@ -22,9 +22,11 @@ mod engine;
 mod exceptions;
 mod failover;
 mod headers;
+mod http_defense;
 mod identity;
 mod logging;
 mod policy_chain;
+mod random_path;
 mod rate_counters;
 mod rate_requests;
 mod rate_responses;
@@ -109,6 +111,8 @@ fn cache_waf_config(
         lfi_detection: true,
         ssrf_detection: true,
         auto_ban: None,
+        http_defense: None,
+        random_path_cc: None,
         bot_detection: true,
         custom_rules: Vec::new(),
         managed_overrides: Vec::new(),

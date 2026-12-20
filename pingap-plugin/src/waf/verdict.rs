@@ -66,6 +66,7 @@ impl WafPlugin {
         );
         let (response, challenged) = if denial.challenge {
             let outcome = mint_challenge(MintRequest {
+                method: &request_data.method,
                 request_id,
                 original_url,
                 site_id: host,
@@ -397,6 +398,7 @@ impl WafPlugin {
                 format!("{}?{}", request_data.path, request_data.query)
             };
             let outcome = mint_challenge(MintRequest {
+                method: &request_data.method,
                 request_id,
                 original_url: &original_url,
                 site_id: host,

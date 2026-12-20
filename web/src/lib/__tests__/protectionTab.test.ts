@@ -6,6 +6,7 @@ describe('parseTab', () => {
   it('keeps the canonical tabs', () => {
     expect(parseTab('overview')).toBe('overview')
     expect(parseTab('engine')).toBe('engine')
+    expect(parseTab('http')).toBe('http')
     expect(parseTab('managed')).toBe('managed')
     expect(parseTab('custom')).toBe('custom')
     expect(parseTab('paths')).toBe('paths')

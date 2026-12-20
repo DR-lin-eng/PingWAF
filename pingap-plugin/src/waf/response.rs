@@ -17,6 +17,9 @@ impl WafPlugin {
         }
 
         traffic::record_origin(ctx, status);
+        request::random_path::origin_response(ctx, status);
+        defense::record_origin(ctx, status);
+        defense::protect_cache(ctx, upstream_response)?;
 
         // Consume the pending state exactly once. Requests served
         // locally or from cache do not require response accounting.
@@ -64,6 +67,17 @@ impl WafPlugin {
         ctx: &mut Ctx,
         upstream_response: &mut ResponseHeader,
     ) -> pingora::Result<ResponsePluginResult> {
+        // Install the response guard before logging snapshots its headers.
+        let shielded = defense::prepare_headers(
+            ctx,
+            upstream_response,
+            session.req_header().version,
+        )?;
+        let response_outcome = if shielded {
+            ResponsePluginResult::Modified
+        } else {
+            ResponsePluginResult::Unchanged
+        };
         // Runs after `handle_cache_headers`, which stamped the same phase
         // into `x-cache-status`: the phase is final here, and this is the
         // only stage where the cache state is reachable (the body stage has
@@ -73,6 +87,9 @@ impl WafPlugin {
         } else {
             String::new()
         };
+        if matches!(cache_status.as_str(), "hit" | "stale-updating" | "stale") {
+            request::random_path::cached(ctx);
+        }
         if cache_status == "hit" {
             traffic::record_cached(ctx, upstream_response.status.as_u16());
         }
@@ -96,11 +113,11 @@ impl WafPlugin {
         let _ = upstream_response.insert_header("server-timing", merged);
 
         let Some(request_id) = ctx.state.request_id.clone() else {
-            return Ok(ResponsePluginResult::Unchanged);
+            return Ok(response_outcome);
         };
         // Without an agent nothing was registered at request time.
         let Some(agent) = PingWafAgent::instance() else {
-            return Ok(ResponsePluginResult::Unchanged);
+            return Ok(response_outcome);
         };
         let status = upstream_response.status.as_u16();
         let upstream_latency_ms =
@@ -126,9 +143,10 @@ impl WafPlugin {
         }
         let outcome = {
             let Some(mut entry) = PENDING_ACCESS.get_mut(&request_id) else {
-                return Ok(ResponsePluginResult::Unchanged);
+                return Ok(response_outcome);
             };
-            let capture_body = entry.body_limit > 0
+            let capture_body = !shielded
+                && entry.body_limit > 0
                 && should_capture_response_body(
                     &entry.method,
                     status,
@@ -182,15 +200,15 @@ impl WafPlugin {
         if let HeaderOutcome::Immediate(facts) = outcome {
             let Some((_, mut pending)) = PENDING_ACCESS.remove(&request_id)
             else {
-                return Ok(ResponsePluginResult::Unchanged);
+                return Ok(response_outcome);
             };
             if should_skip_access_log(&agent, &pending) {
-                return Ok(ResponsePluginResult::Unchanged);
+                return Ok(response_outcome);
             }
             pending.user_identity = identity_from(ctx, pending.user_identity);
             emit_access(&agent, &request_id, pending, facts);
         }
-        Ok(ResponsePluginResult::Unchanged)
+        Ok(response_outcome)
     }
 
     pub(super) fn response_chunk(
@@ -200,21 +218,32 @@ impl WafPlugin {
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
     ) -> pingora::Result<ResponseBodyPluginResult> {
+        // Filtering must work even if the bounded access-log table is full.
+        let changed = defense::filter_chunk(ctx, body, end_of_stream)?;
+        let outcome = if changed {
+            if end_of_stream {
+                ResponseBodyPluginResult::FullyReplaced
+            } else {
+                ResponseBodyPluginResult::PartialReplaced
+            }
+        } else {
+            ResponseBodyPluginResult::Unchanged
+        };
         let Some(request_id) = ctx.state.request_id.clone() else {
-            return Ok(ResponseBodyPluginResult::Unchanged);
+            return Ok(outcome);
         };
         if end_of_stream {
             // The response is complete: take the entry and ship it.
             let Some((_, mut pending)) = PENDING_ACCESS.remove(&request_id)
             else {
-                return Ok(ResponseBodyPluginResult::Unchanged);
+                return Ok(outcome);
             };
             pending.user_identity = identity_from(ctx, pending.user_identity);
             let Some(agent) = PingWafAgent::instance() else {
-                return Ok(ResponseBodyPluginResult::Unchanged);
+                return Ok(outcome);
             };
             let Some(mut facts) = pending.response.take() else {
-                return Ok(ResponseBodyPluginResult::Unchanged);
+                return Ok(outcome);
             };
             // Body content is only kept when the header phase deemed it
             // worth capturing; byte counting happens regardless.
@@ -227,21 +256,21 @@ impl WafPlugin {
                 facts.absorb(chunk, limit);
             }
             if should_skip_access_log(&agent, &pending) {
-                return Ok(ResponseBodyPluginResult::Unchanged);
+                return Ok(outcome);
             }
             emit_access(&agent, &request_id, pending, facts);
-            return Ok(ResponseBodyPluginResult::Unchanged);
+            return Ok(outcome);
         }
         let Some(mut entry) = PENDING_ACCESS.get_mut(&request_id) else {
-            return Ok(ResponseBodyPluginResult::Unchanged);
+            return Ok(outcome);
         };
         let entry = &mut *entry;
         let Some(facts) = entry.response.as_mut() else {
-            return Ok(ResponseBodyPluginResult::Unchanged);
+            return Ok(outcome);
         };
         if let Some(chunk) = body.as_ref() {
             facts.absorb_held(chunk, entry.body_limit, &mut entry.body_charge);
         }
-        Ok(ResponseBodyPluginResult::Unchanged)
+        Ok(outcome)
     }
 }

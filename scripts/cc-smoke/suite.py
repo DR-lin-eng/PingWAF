@@ -43,9 +43,11 @@ def permissions(client):
     client.api("/users", "POST", dict(email=who, password=PASSWORD, role="viewer"))
     viewer = Console(who)
     viewer.site = client.site
-    for path in ["/challenge/url-status", "/challenge/hot-paths"]:
+    for path in ["/challenge/url-status", "/challenge/random-path-status", "/challenge/hot-paths"]:
         viewer.api(client.site + path, expected=(403, 404))
     viewer.update("/challenge", {"url_cc_rules": []}, expected=(403, 404))
+    viewer.api(client.site + "/waf/settings", expected=(403, 404))
+    viewer.update("/waf/settings", {"http_defense": {}}, expected=(403, 404))
     print("OK other user has no access to site counters or policies")
 
 
@@ -190,11 +192,38 @@ if __name__ == "__main__":
             admission(client)
             upload(client)
             emergency(client)
+            from http_defense import verify
+            verify(client)
+            from random_path import verify_random_paths
+            random_saved = verify_random_paths(client)
+            if upgrade:
+                assert client.api(client.site + "/challenge")["enabled"]
+                eventually(lambda: set(client.samples()) == {"/legacy"})
+                # Leave every extension in the database in monitor mode.
+                # Legacy control planes should still see the original four
+                # auto-ban properties and keep the extension on other writes.
+                from http_defense import POLICY, SETTINGS
+                saved = {k: v | dict(mode="monitor") for k, v in POLICY.items()}
+                active = client.update(SETTINGS, dict(http_defense=saved))
+                auto = active["auto_ban"]
+                assert client.update(SETTINGS, dict(auto_ban=auto))["http_defense"] == saved
         if upgrade:
             with server("baseline") as client:
                 legacy(client, 65)
+                old = client.api(client.site + SETTINGS)
+                assert old["auto_ban"] == auto
+                # The previous HTTP-defense workspace understands http_defense
+                # but not random_path_cc. A main-branch binary knows neither.
+                if "http_defense" in old:
+                    assert old["http_defense"] == saved
+                assert "random_path_cc" not in old
+                client.update(SETTINGS, dict(paranoia_level=old["paranoia_level"]))
             with server("candidate") as client:
                 legacy(client, 67)
+                restored = client.api(client.site + SETTINGS)
+                assert restored["auto_ban"] == auto and restored["http_defense"] == saved
+                assert restored["random_path_cc"] == random_saved
+                print("OK old reader and retained HTTP and random path controls after compatible writes")
                 print("OK same database and cache after rollback and re-apply")
     finally:
         origin.shutdown()

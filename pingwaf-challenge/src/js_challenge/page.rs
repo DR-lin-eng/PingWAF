@@ -206,6 +206,12 @@ pub fn generate_js_challenge_html(params: &ChallengePageParams) -> String {
     let pow_js = POW_JS;
     let difficulty = params.difficulty;
     let request_id = js_string(&params.request_id);
+    // The footer is HTML text, not a JavaScript string literal.
+    let ray_id = params
+        .request_id
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
     let nonce = js_string(&params.challenge_nonce);
     let verify_endpoint = js_string(&params.verify_endpoint);
     let original_url = js_string(&params.original_url);
@@ -288,7 +294,7 @@ h1{{font-size:20px;font-weight:600;margin-bottom:12px;color:var(--text)}}
   <div class="status" id="status"></div>
 
   <div class="footer">
-    Protected by <a href="#">{brand_name}</a> · Ray ID: {request_id}
+    Protected by <a href="#">{brand_name}</a> · Ray ID: {ray_id}
   </div>
 </div>
 
@@ -404,13 +410,11 @@ h1{{font-size:20px;font-weight:600;margin-bottom:12px;color:var(--text)}}
           window.location.href = target;
         }}, 500);
       }} else {{
-        submitting = false;
         showStatus('Verification failed. Please refresh and try again.', 'error');
         elements.title.textContent = 'Verification Failed';
       }}
     }};
     xhr.onerror = function() {{
-      submitting = false;
       showStatus('Network error. Please check your connection and refresh.', 'error');
     }};
     xhr.send(JSON.stringify(payload));
@@ -422,14 +426,18 @@ h1{{font-size:20px;font-weight:600;margin-bottom:12px;color:var(--text)}}
     elements.countdown.textContent = remaining;
 
     var interval = setInterval(function() {{
+      // The proof completion callback owns submission. On a fast failure
+      // the timer used to POST the same rejected proof a second time and
+      // spend two failure slots for a single navigation.
+      if (solution) {{
+        clearInterval(interval);
+        return;
+      }}
       remaining--;
       if (remaining <= 0) {{
         clearInterval(interval);
         elements.countdown.textContent = '…';
-        // If PoW is still running, the completion callback submits it; the
-        // countdown must not fail the challenge.
-        if (solution) submitSolution();
-        else showStatus('Still verifying your browser…', '');
+        showStatus('Still verifying your browser…', '');
       }} else {{
         elements.countdown.textContent = remaining;
         // Update progress during countdown
@@ -604,6 +612,20 @@ mod tests {
                 "default page is missing id={id}"
             );
         }
+    }
+
+    #[test]
+    fn countdown_cannot_retry_a_rejected_proof() {
+        let params = ChallengePageParams {
+            request_id: "ray-42<&>".into(),
+            ..Default::default()
+        };
+        let html = generate_js_challenge_html(&params);
+        assert!(html.contains("Ray ID: ray-42&lt;&amp;&gt;"));
+        let scripts = challenge_scripts(&params);
+        assert_eq!(scripts.matches("submitSolution();").count(), 1);
+        assert_eq!(scripts.matches("submitting = false;").count(), 1);
+        assert!(scripts.contains("Still verifying your browser"));
     }
 
     #[test]

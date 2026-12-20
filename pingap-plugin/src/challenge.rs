@@ -480,6 +480,7 @@ impl Plugin for ChallengePlugin {
         // difficulty is recorded in the pending entry, so verification checks
         // exactly what the page was told.
         let outcome = mint_challenge(MintRequest {
+            method: req.method.as_str(),
             request_id: &request_id,
             original_url: &original_url,
             site_id: &site_id,

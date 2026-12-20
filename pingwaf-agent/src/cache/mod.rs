@@ -19,7 +19,11 @@ use pingwaf_proto::control_plane as proto;
 pub mod adaptive;
 pub mod assets;
 mod auto_ban;
+mod defense;
+pub use defense::{DefenseHit, DefenseKind, DefenseSignal};
+pub use proto::{HttpDefense, HttpHeaderRule};
 mod persist;
+pub mod random_path;
 pub mod url_cc;
 
 mod blocks;
@@ -161,6 +165,9 @@ fn effective_auto_ban(site: &SiteRules) -> Option<proto::WafAutoBan> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockedIpEntry {
+    /// Machine-readable ownership. A manual reason can look like a rule name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defense: Option<DefenseKind>,
     pub ip: String,
     pub site_id: String,
     pub reason: String,
@@ -294,11 +301,13 @@ pub struct RuleCache {
     inner: ArcSwap<CachedRules>,
     adaptive: DashMap<String, Arc<adaptive::Meter>>,
     url_cc: DashMap<String, Arc<url_cc::Policies>>,
+    random_paths: DashMap<String, Arc<random_path::Guard>>,
     pub assets: assets::Assets,
     hello: DashMap<String, Arc<arc_swap::ArcSwapOption<[u8; 32]>>>,
     /// Dynamically blocked IPs: key = "site_id:ip"
     blocked_ips: DashMap<String, BlockedIpEntry>,
     waf_auto_ban_counters: Mutex<AutoBanCounters>,
+    defense_counters: defense::Counters,
     /// Secondary index over the CIDR entries of `blocked_ips`, keyed by site
     /// id, with the nets pre-parsed. The lookup slow path walks only this —
     /// per-site and parse-free — instead of scanning the whole map.
@@ -354,10 +363,12 @@ impl RuleCache {
             inner: ArcSwap::new(Arc::new(CachedRules::default())),
             adaptive: DashMap::new(),
             url_cc: DashMap::new(),
+            random_paths: DashMap::new(),
             assets: assets::Assets::default(),
             hello: DashMap::new(),
             blocked_ips: DashMap::new(),
             waf_auto_ban_counters: Mutex::new(AutoBanCounters::default()),
+            defense_counters: defense::Counters::default(),
             cidr_index: DashMap::new(),
             cache_dir: cache_dir.clone(),
             agent_id,
@@ -386,6 +397,7 @@ impl RuleCache {
         // Quotas persisted with the rules take effect before the first push
         // from the control plane arrives.
         cache.load_baselines();
+        cache.refresh_random_paths();
         cache.load_assets();
         cache.apply_cache_quotas();
 

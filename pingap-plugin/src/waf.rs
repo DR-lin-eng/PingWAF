@@ -30,6 +30,8 @@ mod body;
 mod bots;
 mod clearance;
 mod configuration;
+mod defense;
+pub(crate) use defense::challenge_signal;
 mod events;
 mod exceptions;
 mod headers;
@@ -223,6 +225,9 @@ impl Plugin for WafPlugin {
         session: &mut Session,
         ctx: &mut Ctx,
     ) -> pingora::Result<RequestPluginResult> {
+        if step == PluginStep::ProxyUpstream {
+            return Ok(request::random_path::before_origin(self, session, ctx));
+        }
         if step != self.plugin_step {
             return Ok(RequestPluginResult::Skipped);
         }
@@ -291,6 +296,8 @@ impl Plugin for WafPlugin {
         if let Some(result) = request.check_rate_limits(session, ctx) {
             return Ok(result);
         }
+        request.track_defense(ctx);
+        request.plan_random_path(ctx);
         request.inspect(session, ctx)
     }
 

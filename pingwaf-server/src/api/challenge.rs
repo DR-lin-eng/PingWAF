@@ -91,6 +91,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/sites/{site_id}/challenge/status", get(status))
         .route(
+            "/sites/{site_id}/challenge/random-path-status",
+            get(random_path_status),
+        )
+        .route(
             "/sites/{site_id}/challenge/url-status",
             get(super::url_cc::status),
         )
@@ -98,6 +102,16 @@ pub fn routes() -> Router<AppState> {
             "/sites/{site_id}/challenge/hot-paths",
             get(super::url_cc::hot_paths),
         )
+}
+
+async fn random_path_status(
+    State(state): State<AppState>,
+    current: AuthUser,
+    Path(site_id): Path<String>,
+) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
+    let id = parse_uuid(&site_id, "site id")?;
+    load_site_read(&state.db, id, &current).await?;
+    Ok(Json(state.cache_status.random_path(id).await))
 }
 
 async fn status(

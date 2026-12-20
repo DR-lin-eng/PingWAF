@@ -429,9 +429,29 @@ pub fn sweep_stale_access(ttl: Duration) -> usize {
 pub(super) fn emit_access(
     agent: &PingWafAgent,
     request_id: &str,
-    pending: PendingAccess,
+    mut pending: PendingAccess,
     response: ResponseFacts,
 ) {
+    // Header rules can name credentials. Avoid exposing their values in
+    // replayable access entries, even when a rule only monitors the request.
+    if pending.waf_triggered
+        && let Some(site) = agent.get_rules_for_site(&pending.site_id)
+        && let Some((config, _)) = site.http_defense()
+        && let Some(filter) =
+            config.headers.as_ref().filter(|h| h.mode != "off")
+    {
+        for rule in &filter.rules {
+            pending
+                .request_headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case(&rule.name));
+            if rule.name.eq_ignore_ascii_case("user-agent") {
+                pending.user_agent.clear();
+            }
+            if rule.name.eq_ignore_ascii_case("referer") {
+                pending.referer.clear();
+            }
+        }
+    }
     let total_latency_ms = pending.start.elapsed().as_millis() as u64;
     let response_body_truncated = response.truncated();
     // Streaming counts the real bytes; the announced content length only

@@ -14,31 +14,26 @@ impl RuleCache {
         let _sync =
             pingwaf_profiler::timed_method(pingwaf_profiler::Method::AgentSync);
         let site_id = bundle.site_id.clone();
-        let previous_timeout = self
-            .inner
-            .load()
-            .sites
-            .get(site_id.as_str())
-            .map(|site| site.downstream_timeout_secs);
+        let previous_site = self.get_site_rules_by_id(&site_id);
         let mut converted = Self::convert_bundle(bundle, &HashMap::new());
-        // A rule bundle does not carry site-level fields. Preserve the value
-        // learned from the full SiteConfig instead of resetting it to 60 on
-        // every incremental rule sync.
-        if let Some(timeout) = previous_timeout {
-            converted.downstream_timeout_secs = timeout;
+        // A RuleBundle omits the site envelope. A rule edit must retain the
+        // host aliases and trusted proxy boundary that selected this site.
+        if let Some(old) = &previous_site {
+            converted.domain = old.domain.clone();
+            converted
+                .alternate_domains
+                .clone_from(&old.alternate_domains);
+            converted.status = old.status;
+            converted.proxy_trust.clone_from(&old.proxy_trust);
+            converted.forwarded_headers = old.forwarded_headers;
+            converted.downstream_timeout_secs = old.downstream_timeout_secs;
         }
         let site_rules = Arc::new(converted);
         let domain = site_rules.domain.clone();
-        let alternate_domains = site_rules.alternate_domains.clone();
 
         // Capture the pre-sync enforcement state: leaving it (block mode,
         // observation off) invalidates the site's WAF auto-blocks.
-        let previous = self
-            .inner
-            .load()
-            .sites
-            .get(site_id.as_str())
-            .and_then(|s| effective_auto_ban(s));
+        let previous = previous_site.as_deref().and_then(effective_auto_ban);
 
         // Built once here and shared into the snapshot by pointer: the rcu
         // closure can retry on contention, and a bundle push must not
@@ -55,43 +50,13 @@ impl RuleCache {
         // Swap in updated rules
         self.inner.rcu(|current| {
             let mut updated = (**current).clone();
-            // Remove old domain index entries for this site. Removal keys
-            // are normalised the same way as insertion keys below, so an
-            // entry written as `EXAMPLE.com` is still findable for cleanup.
-            if let Some(old_site) = updated.sites.get(site_id.as_str()) {
-                // A domain can be shared by several sites; only drop the
-                // index entry when it still points at *this* site, otherwise
-                // updating one site silently unhooks the other.
-                let domains = std::iter::once(&old_site.domain)
-                    .chain(old_site.alternate_domains.iter());
-                for domain in domains {
-                    let key = normalize_host(domain);
-                    if updated
-                        .domain_index
-                        .get(key.as_str())
-                        .is_some_and(|id| id.as_ref() == site_id.as_str())
-                    {
-                        updated.domain_index.remove(key.as_str());
-                    }
-                }
-            }
-            // Insert new site. The site id is shared between the index
-            // entries instead of duplicated per domain, and domain keys
-            // are moved in from their Strings without a heap copy.
-            let site_id_key: Arc<str> = Arc::from(site_id.as_str());
-            updated.domain_index.insert(
-                Arc::from(normalize_host(&domain)),
-                Arc::clone(&site_id_key),
+            // A rule-only update never changes domain ownership. In
+            // particular, an unknown site must not claim the empty host,
+            // and this update must not take a shared domain from its owner.
+            updated.sites.insert(
+                Arc::clone(&site_rules.site_id),
+                Arc::clone(&site_rules),
             );
-            for alt in &alternate_domains {
-                updated.domain_index.insert(
-                    Arc::from(normalize_host(alt)),
-                    Arc::clone(&site_id_key),
-                );
-            }
-            updated
-                .sites
-                .insert(Arc::clone(&site_id_key), Arc::clone(&site_rules));
             // Every bundle carries the complete failover registry, so one
             // push refreshes it wholesale — including wholesale deletions
             // (an empty registry must replace a stale non-empty one).
@@ -145,6 +110,7 @@ impl RuleCache {
         });
 
         self.sync_url_cc(&site_id, &site_rules);
+        self.sync_random_paths(&site_rules);
         info!(site_id = %site_id, domain = %domain, "Updated rule cache from bundle");
 
         // The bundle may have changed a site's cache rules, so the per-domain
@@ -161,6 +127,7 @@ impl RuleCache {
             .get(site_id.as_str())
             .and_then(|s| effective_auto_ban(s));
         self.reconcile_auto_ban(&site_id, previous, current);
+        self.reconcile_defense(&site_id, previous_site.as_deref());
 
         // Persist (debounced: a full sync pushes one bundle per site).
         if let Err(e) = self.persist_after_update() {
@@ -188,13 +155,7 @@ impl RuleCache {
         // Pre-sync enforcement state per site, so leaving enforcing mode
         // (block → monitor/off, observation on) drops the site's stale
         // WAF auto-blocks after the swap.
-        let previous: HashMap<String, Option<proto::WafAutoBan>> = self
-            .inner
-            .load()
-            .sites
-            .iter()
-            .map(|(id, s)| (id.to_string(), effective_auto_ban(s)))
-            .collect();
+        let previous = self.inner.load_full();
 
         // The bundles embed the same registry in every site; one pass over
         // whichever bundle carries it is enough. Built once outside the
@@ -378,12 +339,13 @@ impl RuleCache {
         for (id, site) in &current.sites {
             self.sync_url_cc(id, site);
         }
-        for id in previous.keys() {
-            if !current.sites.contains_key(id.as_str()) {
+        for id in previous.sites.keys() {
+            if !current.sites.contains_key(id.as_ref()) {
                 self.clear_site_blocks(id);
             }
         }
         drop(current);
+        self.refresh_random_paths();
 
         // Sites that left enforcing mode lose their WAF auto-blocks, the
         // same way as on a single-bundle update.
@@ -394,11 +356,13 @@ impl RuleCache {
                 .sites
                 .get(site.id.as_str())
                 .and_then(|s| effective_auto_ban(s));
+            let old = previous.sites.get(site.id.as_str()).map(Arc::as_ref);
             self.reconcile_auto_ban(
                 &site.id,
-                previous.get(&site.id).copied().flatten(),
+                old.and_then(effective_auto_ban),
                 current,
             );
+            self.reconcile_defense(&site.id, old);
         }
 
         if let Err(e) = self.persist_after_update() {

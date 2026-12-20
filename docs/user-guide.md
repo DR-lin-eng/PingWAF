@@ -405,7 +405,7 @@ Disabling a managed rule is **not** a way to stop that attack class from being b
 
 A site without explicit settings inherits the aggregate of its enabled rules: `block` when any rule blocks, otherwise `monitor`. It never silently lands on `off` — an unconfigured site keeps detecting and logging, and only an explicit **Off** (or the engine switch) turns inspection off.
 
-The **WAF engine** switch covers the rule engine only — managed rules, custom rules and the monitor downgrades above. IP / geo access rules, bot protection, AI crawl control, CC protection and rate limiting are separate layers that keep enforcing while the engine is off; turn those off on their own pages.
+The **WAF engine** switch covers managed rules, custom rules, their monitor downgrades and [HTTP protection](#http-protection). IP and geo access rules, bot protection, AI crawl control, CC protection and rate limiting are separate layers with independent switches.
 
 ### Under Attack Mode
 
@@ -1150,12 +1150,59 @@ rule are described under [Challenges](#challenges-cc-protection).
 
 ### Automatic bans after WAF blocks
 
-Under **Site → Protection → WAF**, configure how many blocked requests from
+Under **Site → Web protection → HTTP protection**, configure how many blocked requests from
 one source IP trigger a temporary ban. Each Agent counts blocks for the site
 over the configured window. A ban expires at the configured time even if more
 requests arrive while it is active. Upgrade existing Agents before changing
 the policy. Existing sites keep the previous 600-second ban after one block
 until you change the settings. New sites start with automatic bans disabled.
+
+### HTTP protection
+
+Open **Sites → Web protection → HTTP protection**. Check the trusted proxy
+configuration before enabling a per-IP action. Upgrade every serving edge.
+The coverage line counts agents reporting in the last three minutes and
+cannot confirm the configuration on offline nodes. Start in monitor mode.
+The site engine switch, site mode and global observation mode cap the
+actions on this page. Existing manual blocks and authentication still apply.
+
+| Control | Behavior |
+|---|---|
+| Repeated WAF violations | Uses the engine's existing automatic ban policy. A request denied by several filters counts once. A retry during a ban does not extend it. |
+| Failed challenges | Counts rejected submissions for live challenges issued to the requesting host and client IP. A successful, single-use verification clears both failed and unanswered counts. Repeated challenge issuance has a separate optional threshold and a ten-second grace period. |
+| Directory scanning | Requires both a total number of final upstream 404s and a minimum number of distinct canonical paths from one source. Only GET and HEAD count. Queries, cache hits and local responses cannot create distinct paths. |
+| HTTP request types | Allow or deny listed methods. Include OPTIONS for preflight where needed. An optional media-type list requires exactly one matching Content-Type on POST, PUT and PATCH. |
+| Request headers | Match presence, absence, equality, prefix or substring on any occurrence. Comparisons ignore ASCII case. Use only presence checks for credentials. |
+| Sensitive error detection | Examines text, HTML, JSON and XML error bodies for SQL, PHP and common runtime diagnostics. A match replaces the whole body with a generic response, preserving the status. Optional small 2xx coverage is intended for applications that report failures with a success code. |
+
+Try 5 failed submissions in 60 seconds and a 300-second ban. Leave the
+unanswered threshold at zero until you have checked shared IPs and slow
+devices. For directory scans, start with 30 responses across at least 15
+different paths in 60 seconds. Keep static assets excluded when broken images
+can generate many 404s. For extensionless media, add one path prefix per
+line, such as `/media`. It also covers `/media/a` and excludes `/mediator`.
+URL-specific error limits remain independent. A WAF path exception also skips
+request filtering, scan counting and error inspection. A rate-limit exception
+or a reporting-node exception with **Skip CC too** skips scan counting.
+Temporary bans are site-wide per edge. Aliases share the same budget.
+Use **View and lift bans** to inspect and unblock a source.
+
+Error protection supports identity, gzip, deflate, Brotli and Zstandard.
+Enforcement buffers eligible bodies up to 256 KiB on the wire and 512 KiB
+decoded. Eligible responses receive `no-store`. On a limit or decode failure,
+the edge withholds 4xx/5xx content and passes through optional 2xx content
+with an inspection-limit event. A matching `no-transform` response is stopped
+without rewriting its bytes. Downloads, partial responses, SSE and upgraded
+connections are outside this coverage. Disable debug output in the application
+as well. Inspected response bodies are excluded from access-log previews.
+The detector does not attribute server errors to the visitor as attacks.
+
+There is no migration after 132 for these settings. Back up the site and
+disable the new policies or switch them to monitor before a downgrade.
+Version `c4e039d1` ignores the extension. Editing automatic bans on that
+older server can overwrite it. Check the settings again after upgrading.
+See the [API fields](api.md#http_defense) and the separate
+[dynamic content design proposal](zh/dynamic-content-design.md).
 
 ## Log Management
 
@@ -1175,7 +1222,7 @@ until you change the settings. New sites start with automatic bans disabled.
 - Filter by status code, path, client IP
 - The response status is what the client received. Upstream status is shown
   when the log records an origin address and status.
-- Request headers and a body preview (up to 8 KiB by default — `--max-body-log-size`, `0` disables body capture) are stored in PostgreSQL, so requests can be inspected from the dashboard without Elasticsearch. Headers are kept **verbatim**, including `Authorization`, `Cookie` and `Set-Cookie`, so treat the log store as a credential store: restrict database/Elasticsearch access, encrypt their backups, and keep the retention window as short as investigations allow — see [Log Retention](#log-retention).
+- Request headers and a body preview (up to 8 KiB by default — `--max-body-log-size`, `0` disables body capture) are stored in PostgreSQL, so requests can be inspected from the dashboard without Elasticsearch. HTTP protection excludes inspected response bodies and removes configured filter headers from flagged access records. Other headers are kept **verbatim**, including `Authorization`, `Cookie` and `Set-Cookie`, so treat the log store as a credential store: restrict database/Elasticsearch access, encrypt their backups, and keep the retention window as short as investigations allow — see [Log Retention](#log-retention).
 - Static-asset requests (path ending in a configured suffix) that triggered no security rule are not recorded when the deployment-wide filter is on — see [Log Retention](#log-retention). Requests that did trigger a rule always appear here
 
 Traffic and threat charts count recorded `block` events. An origin's 403 or
@@ -2034,6 +2081,48 @@ Open **Sites → Protection → Rate limiting and challenge**. Enable CC and ada
 - One stressed window starts observation. Two consecutive windows trigger targeted browser challenges and short 429 responses for repeated requests.
 - Three consecutive windows with origin impact lower the repeat threshold. When one route dominates at least 65% of the sample, protection also challenges new HTML navigations to that route and sheds alternate sessionless GET/HEAD requests to it. Ordinary writes never receive that first-visit treatment.
 - Three quiet windows reduce the level by one. Global observation records adaptive decisions without enforcing them. Existing CC path exemptions and site-bound clearance cookies are respected. These signals describe application pressure, not upstream link saturation.
+
+### Random path CC protection
+
+Under **Sites → Web protection → Rate limiting and challenge**, save the
+CC master switch, then open **Random path CC protection**. This opt-in
+control works independently of site adaptation and URL rules. Upgrade all
+serving edges first. Start in monitor mode and verify trusted client IPs.
+Global observation takes precedence.
+
+Each edge pools GET and HEAD traffic across a site's aliases. Only requests
+that still need an origin after cache lookup enter the budget. Changing a
+query does not create a new path. A different address for every request and
+an origin that returns 200 for every path are both covered. A single hot
+route still belongs in [URL protection](#url-level-protection).
+
+Use narrow business templates such as `/article/{id}`, `/user/{uuid}`,
+`/assets/app.{hash}.js`, an exact `/health` path, or `/public/*` for the
+descendants of that directory. Templates exempt only this control. A file
+suffix or an arbitrary Cookie or Authorization header grants no exemption.
+CC path exclusions, challenge/rate-limit path exceptions and reporting
+exceptions with **Skip CC too** apply. Writes remain subject to the other
+layers.
+
+The edge learns successful paths across two healthy two-second windows.
+Probation lasts two minutes, learned paths age out after 15 minutes, and
+pressure freezes learning. The table has 2,048 slots per active site and
+contains hashes. Evaluate traffic against the new-path rate and share, path
+diversity, lexical hints, source fan-out, cache misses, backlog, latency,
+404/405, 429 and 5xx responses. Sustained pressure moves from watching
+(L1) to optional HTML challenges (L2), a shared origin rate and concurrency
+limit (L3), and a quarter of those limits for unverified traffic (L4).
+A severe burst can enter L3 early. Detection takes samples first, so some
+initial requests can reach the origin. Two quiet intervals lower the level
+by one. Recovery retains the last incident summary.
+
+The defaults are 30 new requests/s, 70% new, 12 source addresses, an
+origin budget of 30 requests/s and 16 concurrent requests, and 800 ms for
+slow responses. Tune these against peak traffic **per edge**. The limits
+apply to new paths during mitigation. Cache hits, learned paths and declared
+business paths do not compete for those slots. The dashboard links to
+`random_path_cc` events, distinguishes simulation from enforcement and
+ignores stale policy revisions. See the [configuration](api.md#random_path_cc).
 
 ### URL-level protection
 

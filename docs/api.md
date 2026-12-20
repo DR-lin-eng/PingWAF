@@ -2533,9 +2533,9 @@ Patch semantics: omitted fields keep their current value.
 ```
 
 `waf_enabled` is the explicit engine switch (`true` default). With it off the
-data plane skips the WAF rule engine for the site — managed rules, custom
-rules and the monitor downgrades. It is not a master switch for the site's
-other protections: IP / geo access rules, bot protection, AI crawl control, CC
+data plane skips managed and custom rules, HTTP protection, automatic
+WAF bans and the monitor downgrades. Other protection layers still apply.
+IP / geo access rules, bot protection, AI crawl control, CC
 challenges, rate limiting, mTLS and basic auth are built independently and
 keep enforcing. `advanced_mode` raises the managed ruleset
 to the Strict level with body deep inspection. The three `monitor_*` lists
@@ -2601,6 +2601,108 @@ existing site preserves the historical one-hit, 600-second ban. Changing
 that behavior requires Agent 0.33.30 or newer on the site's serving nodes.
 Disabling automatic bans clears the site's WAF-originated bans and counters.
 
+#### `random_path_cc`
+
+Opt-in protection for GET and HEAD requests spread over many new paths,
+including sites that return 200 for unknown routes. Saved with the WAF
+settings for compatibility with migration 132. The CC master switch and
+global observation mode govern execution, separately from the WAF engine
+and the older adaptive and URL policies.
+
+Send the complete `random_path_cc` object and copy the last GET's
+`updated_at` into `random_path_if_updated_at`. A conflict returns 409.
+Omitting `random_path_cc` preserves it, including on unrelated auto-ban and
+HTTP protection writes. GET and PUT also return `random_path_revision`,
+the server-issued revision for comparing [node samples](#get-sitessite_idchallengerandom-path-status).
+It is zero for an absent policy. The following example starts in monitor mode.
+
+```json
+{
+  "random_path_if_updated_at": "2026-12-20T00:00:00Z",
+  "random_path_cc": {
+    "mode": "monitor",
+    "min_rps": 30,
+    "new_percent": 70,
+    "min_sources": 12,
+    "max_rps": 30,
+    "max_inflight": 16,
+    "latency_ms": 800,
+    "challenge_browsers": true,
+    "normal_paths": ["/article/{id}", "/user/{uuid}", "/assets/app.{hash}.js", "/health"]
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `mode` | `off` by default, `monitor` for simulation, `block` for graduated enforcement |
+| `min_rps` | 1–1,000,000 new path requests/s, averaged over two seconds |
+| `new_percent` | 30–100 percent of eligible origin candidates on unfamiliar paths. Severe origin impact with at least twice the rate floor can also qualify |
+| `min_sources` | 2–64 distinct resolved source IPs for the distributed signal |
+| `max_rps`, `max_inflight` | 1–1,000,000 requests/s and 1–100,000 concurrent requests for unfamiliar paths per edge during mitigation. The rolling rate keeps a partial 100 ms slice to avoid boundary bursts |
+| `latency_ms` | 20–60,000 ms for slow final origin headers |
+| `challenge_browsers` | Challenge eligible unverified GET navigations from L2. When false, rate and concurrency enforcement still apply from L3 |
+| `normal_paths` | Up to 32 unique paths of at most 256 bytes. Exact path, descendants via `/prefix/*`, a 1–20 digit `{id}`, a dashed `{uuid}` or an 8–64 hex `{hash}`. Only a final filename may embed `{hash}`. Queries, dot segments, percent escapes and `/*` are invalid |
+
+The settings page is under [Random path CC protection](user-guide.md#random-path-cc-protection).
+Use the `random_path_cc` rule ID to correlate security events. The early
+request pass keeps the original path and trusted source. The actual limit
+is checked after cache lookup, before origin peer selection. It does not
+ban individual IP addresses or charge a cache hit.
+
+#### `http_defense`
+
+Optional, per-site controls. Omitting this property preserves it, sending
+`{}` clears all five modules, and sending a populated object replaces the
+module set. Omitted modules are off. Every supplied module has a `mode` of
+`off`, `monitor` or `block`. The engine, site mode and global observation
+switch can lower enforcement. The four existing `auto_ban` fields remain
+independent at the API boundary.
+
+Pass `http_defense_if_updated_at` from the last GET. A stale value returns
+409. The example below is a trial configuration. Replace the timestamp with
+the site's current revision.
+
+```json
+{
+  "http_defense_if_updated_at": "2026-12-20T00:00:00Z",
+  "http_defense": {
+    "requests": {
+      "mode": "monitor", "method_policy": "deny",
+      "methods": ["TRACE", "TRACK", "CONNECT"], "content_types": []
+    },
+    "headers": {
+      "mode": "monitor",
+      "rules": [{ "name": "X-Deprecated-Client", "operator": "present", "value": "" }]
+    },
+    "challenge": {
+      "mode": "monitor", "window_secs": 60, "threshold": 5,
+      "duration_secs": 300, "unanswered_threshold": 0
+    },
+    "directory": {
+      "mode": "monitor", "window_secs": 60, "threshold": 30,
+      "duration_secs": 300, "distinct_paths": 15,
+      "ignore_static": true, "exclude_prefixes": ["/media"]
+    },
+    "errors": { "mode": "monitor", "include_success": false }
+  }
+}
+```
+
+| Module | Validation and matching |
+|---|---|
+| `requests` | `method_policy` accepts `allow` or `deny`. Up to 32 unique uppercase method tokens of 1–32 bytes. Active allow lists require a method. With `deny`, an empty list requires a media type. Up to 24 distinct type/subtype values, each at most 127 bytes. Omit parameters and wildcards. The optional list covers POST, PUT and PATCH. |
+| `headers` | Up to 32 rules. The name must be a valid header token of at most 96 bytes. `present` and `missing` require an empty value. `equals`, `prefix` and `contains` require 1–256 printable ASCII bytes. Authorization, Proxy-Authorization, Cookie, X-API-Key, API-Key, X-Auth-Token and X-Access-Token support presence checks only. Any matching occurrence triggers the filter. |
+| `challenge` | `threshold` 1–100, `window_secs` 1–600, `duration_secs` 1–86400. `unanswered_threshold` is 0 or 3–200. When enabled it requires a window of at least 15 seconds and allows at least 10 seconds to solve. |
+| `directory` | `threshold` 2–256 and `distinct_paths` 2 through the threshold. Same window and duration ranges. Up to 32 distinct canonical path prefixes, each at most 256 bytes, with no trailing slash. `ignore_static` excludes common static suffixes from 404 counting. |
+| `errors` | `include_success` is a boolean. See [body limits and handling](user-guide.md#http-protection). |
+
+GET and PUT return read-only `http_defense_nodes` counts for fresh site
+heartbeats in the last three minutes. `reporting: 0` means unknown support.
+Older agents ignore this optional configuration. No new database migration
+is required. The server stores the HTTP extension in the existing site
+auto-ban JSON object while keeping its legacy fields readable.
+
 **Response (200)** — the same fields on `GET` and `PUT`:
 
 ```json
@@ -2614,6 +2716,8 @@ Disabling automatic bans clears the site's WAF-originated bans and counters.
   "monitor_managed_rules": ["930120"],
   "body_stage_timeout_secs": 30,
   "auto_ban": { "enabled": false, "window_secs": 60, "threshold": 5, "duration_secs": 300 },
+  "http_defense": {},
+  "http_defense_nodes": { "reporting": 1, "supported": 1 },
   "created_at": "2025-01-01T00:00:00Z",
   "updated_at": "2025-01-01T00:00:00Z"
 }
@@ -5076,6 +5180,32 @@ buckets are conservative counts capped at 256. A signal alone does not
 imply an attack. Only final upstream responses supply latency, 401/403,
 404/405, 429 and 5xx samples. `observed` counts would-be interventions
 separately from `mitigated`.
+
+### GET /sites/{site_id}/challenge/random-path-status
+
+Requires read access to this site. Returns one row per reporting edge from
+the last three minutes with `agent_id`, `reported_at`, `supported`, `sample`,
+`signals` and `last_signals`. An empty list means no recent heartbeat.
+Older agents report `supported: false`. A null sample means the module is
+inactive or has not been applied. Match `sample.revision` to the site's
+`random_path_revision` before displaying counters.
+
+- `level` runs from 0 (normal) to 4 (strict). `observe` marks simulated
+  actions. `last_level`, `last_pressure_at` (Unix seconds), `last_new_rps`,
+  `last_sources` and `last_distinct_percent` survive recovery.
+- Completed two-second samples report `new_rps`, `new_percent`,
+  `distinct_percent`, `random_percent`, `sources` (capped at 64),
+  `window_cache_lookups`, `cache_miss_percent`, `slow_percent`,
+  `error_percent` (429 or 5xx) and `missing_percent` (404 or 405).
+  Skip the cache percentage when the lookup count is zero.
+- `inflight`, `baseline_rps` and `known_paths` are gauges. The cumulative
+  `attempts` equal `admitted` plus `challenged` plus `throttled`.
+  `observed` is a subset of admitted traffic. `cache_hits`, `cache_misses`,
+  `known_requests` and `excluded` are separate counters. A policy or
+  effective mode change, CC disable or process restart resets the detector.
+- Signals include `surge`, `novel`, `diverse`, `random`, `distributed`,
+  `miss`, `backlog`, `slow`, `missing` and `errors`. Heartbeats contain
+  aggregate measurements only.
 
 ### GET /sites/{site_id}/challenge/url-status
 
