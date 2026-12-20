@@ -442,3 +442,94 @@ async fn oversized_verification_is_rejected_without_parsing_a_partial_object() {
     assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
     assert!(header_value(&r, "set-cookie").is_none());
 }
+
+#[tokio::test]
+async fn repeated_failure_is_site_scoped_and_only_a_consumed_solution_resets_it()
+ {
+    let config = site_challenge_config(60, 60, 4, 4);
+    let (_guard, agent, _dir) =
+        install_challenge_agent(Some(config.clone())).await;
+    let _reset = GuardTablesReset;
+    agent
+        .rule_cache
+        .update_from_bundle(&proto::RuleBundle {
+            site_id: "site-1".into(),
+            config_hash: "new-policy".into(),
+            challenge: Some(config),
+            waf: Some(proto::WafConfig {
+                enabled: true,
+                mode: 2,
+                auto_ban: Some(proto::WafAutoBan::RECOMMENDED),
+                http_defense: Some(proto::HttpDefense {
+                    challenge: Some(proto::ChallengeAbuse {
+                        mode: "block".into(),
+                        threshold: 2,
+                        window_secs: 60,
+                        duration_secs: 120,
+                        unanswered_threshold: 0,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let plugin = ChallengePlugin::new(
+        &toml::from_str::<PluginConf>(r###"cookie_secret = "test-secret""###)
+            .unwrap(),
+    )
+    .unwrap();
+    let client = "198.51.100.58";
+    let host = "example.com";
+    let other = "198.51.100.59";
+    let now = now_secs();
+    let (_, _, id) = challenge_page_as(&plugin, host, client).await;
+    let pending = peek_pending(&id).unwrap();
+    let wrong = verify_payload(&id, &unsolved(&pending.nonce, 4), now);
+    for (h, ip) in [(host, other), ("bare.example.com", client), (host, client)]
+    {
+        let RequestPluginResult::Respond(response) =
+            run_verify_submission_as(&plugin, h, ip, &wrong).await
+        else {
+            panic!()
+        };
+        assert_eq!(response.status, 403);
+    }
+    assert!(!agent.is_ip_blocked("site-1", client));
+    assert!(!agent.is_ip_blocked("site-1", other));
+    let valid = verify_payload(&id, &solve(&pending.nonce, 4), now);
+    let RequestPluginResult::Respond(ok) =
+        run_verify_submission_as(&plugin, host, client, &valid).await
+    else {
+        panic!()
+    };
+    assert_eq!(ok.status, 200);
+    for _ in 0..3 {
+        run_verify_submission_as(&plugin, host, client, &valid).await;
+    }
+    assert!(!agent.is_ip_blocked("site-1", client));
+    let (_, _, id) = challenge_page_as(&plugin, host, client).await;
+    let pending = peek_pending(&id).unwrap();
+    let wrong = verify_payload(&id, &unsolved(&pending.nonce, 4), now);
+    for blocked in [false, true] {
+        run_verify_submission_as(&plugin, host, client, &wrong).await;
+        assert_eq!(agent.is_ip_blocked("site-1", client), blocked);
+    }
+    assert!(!agent.is_ip_blocked("site-2", client));
+    let valid = verify_payload(&id, &solve(&pending.nonce, 4), now);
+    let RequestPluginResult::Respond(denied) =
+        run_verify_submission_as(&plugin, host, client, &valid).await
+    else {
+        panic!()
+    };
+    assert_eq!(denied.status, 403);
+    assert!(peek_pending(&id).is_some());
+    agent.rule_cache.unblock_ip("site-1", client);
+    let RequestPluginResult::Respond(ok) =
+        run_verify_submission_as(&plugin, host, client, &valid).await
+    else {
+        panic!()
+    };
+    assert_eq!(ok.status, 200);
+}

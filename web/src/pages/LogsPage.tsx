@@ -122,6 +122,11 @@ function defaultWindow(): { from: string; to: string } {
   return { from: toLocalInputValue(from), to: toLocalInputValue(to) }
 }
 
+const httpControls = new Set([
+  'http-method', 'http-content-type', 'http-header', 'directory-scan',
+  'challenge-abuse', 'error-disclosure', 'error-shield-limit',
+])
+
 /**
  * Deep link for the rule that produced a security event, routed by the
  * protection that emitted it (`event_type`). Rows without a type predate the
@@ -129,6 +134,7 @@ function defaultWindow(): { from: string; to: string } {
  */
 function ruleLink(event: SecurityEvent): string {
   const base = `/sites/${event.site_id}`
+  if (httpControls.has(event.rule_id ?? '')) return `${base}/security/protection?tab=http`
   const rule = encodeURIComponent(event.rule_id ?? '')
   switch (event.event_type) {
     case 'rate_limit':
@@ -796,7 +802,7 @@ export function LogsPage() {
     enabled: canWrite && Boolean(quickAllowSiteId),
   })
 
-  const isWafBlock = selectedEvent &&
+  const isWafBlock = selectedEvent && !httpControls.has(selectedEvent.rule_id ?? '') &&
     ['waf', 'managed'].includes(selectedEvent.event_type ?? '') &&
     ['block', 'blocked'].includes(selectedEvent.action)
   const loggedRuleId = selectedEvent?.rule_id

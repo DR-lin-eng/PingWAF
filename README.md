@@ -69,6 +69,7 @@ The control plane and the data plane talk over the `ControlPlane` gRPC service (
 - **Managed rule sets** — curated signatures you can toggle per site.
 
 ### 🤖 CC & Bot Defense
+- **[HTTP protection](docs/user-guide.md#http-protection)** filters methods, media types and headers, detects repeated failed challenges and distinct missing paths, and withholds sensitive SQL and application errors.
 - **CC protection / 5-second shield** — JavaScript challenge, Proof-of-Work and interactive challenges, with HMAC-signed clearance cookies.
 - **Adaptive CC** learns healthy traffic per site and URL, combining source diversity, scanning, authentication failures, latency, upstream throttling and concurrency.
 - **[URL protection](docs/user-guide.md#url-level-protection)** lets operators turn top paths into per-IP, aggregate QPS, in-flight and adaptive rules with monitoring, throttling and browser challenges.

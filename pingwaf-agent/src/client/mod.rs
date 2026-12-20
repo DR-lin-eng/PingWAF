@@ -3145,6 +3145,7 @@ mod tests {
     fn heartbeat_block_list_is_bounded_and_marked() {
         let entries: Vec<BlockedIpEntry> = (0..MAX_HEARTBEAT_BLOCKED_IPS + 1)
             .map(|index| BlockedIpEntry {
+                defense: None,
                 ip: format!("10.0.{}.{}", index / 256, index % 256),
                 site_id: "00000000-0000-0000-0000-000000000001".to_string(),
                 reason: "test".to_string(),

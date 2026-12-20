@@ -141,6 +141,7 @@ impl Request<'_> {
 
     fn challenge(&self, request_rate: u32) -> HttpResponse {
         mint_challenge(MintRequest {
+            method: &self.data.method,
             request_id: &self.request_id,
             original_url: &self.original_url(),
             site_id: &self.data.host,

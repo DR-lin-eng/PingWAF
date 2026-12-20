@@ -90,4 +90,5 @@ impl UrlCcRule {
     }
 }
 
+mod http_defense;
 mod url_cc;

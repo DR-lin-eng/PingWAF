@@ -33,6 +33,8 @@ pub struct WafConfig {
     pub body_stage_timeout_secs: u32,
     #[serde(default)]
     pub auto_ban: Option<proto::WafAutoBan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_defense: Option<proto::HttpDefense>,
     #[serde(default)]
     pub rule_exceptions: Vec<proto::WafRuleException>,
     /// Site-level WAF grading. Defaults keep old on-disk caches (written

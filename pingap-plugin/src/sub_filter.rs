@@ -13,12 +13,10 @@
 // limitations under the License.
 
 use super::{Error, get_hash_key, get_str_conf, get_str_slice_conf};
+use crate::content_encoding::{ContentEncoding, classify_content_encoding};
 use async_trait::async_trait;
 use bstr::ByteSlice;
 use bytes::{Bytes, BytesMut};
-use flate2::Compression;
-use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
-use flate2::write::{GzEncoder, ZlibEncoder};
 use pingap_config::{PluginCategory, PluginConf};
 use pingap_core::{
     Ctx, HTTP_HEADER_TRANSFER_CHUNKED, ModifyResponseBody, Plugin,
@@ -29,7 +27,6 @@ use pingora::proxy::Session;
 use regex::Regex;
 use regex::bytes::RegexBuilder;
 use std::borrow::Cow;
-use std::io::{Cursor, Read, Write};
 use std::sync::LazyLock;
 use tracing::{debug, warn};
 
@@ -137,51 +134,6 @@ fn parse_subs_filter(rule: &str) -> Option<SubFilterParams> {
 /// makes one full copy per rule, so an unbounded body is a direct memory
 /// lever (2026-10-18 audit).
 const MAX_SUB_FILTER_BYTES: usize = 8 * 1024 * 1024;
-
-/// The content encodings the replacer can transparently decompress, replace
-/// and recompress. Anything else (multi-value encodings, `compress`, ...)
-/// makes the whole response pass through untouched.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum ContentEncoding {
-    /// No meaningful encoding: run the replacement on the raw bytes.
-    #[default]
-    Plain,
-    /// `gzip` / `x-gzip`.
-    Gzip,
-    /// `deflate` (zlib wrapper; raw deflate is attempted as a fallback).
-    Deflate,
-    /// `br` (Brotli, RFC 7932).
-    Brotli,
-    /// `zstd` (Zstandard, RFC 8878).
-    Zstd,
-}
-
-/// Classifies the `Content-Encoding` of a response.
-///
-/// Returns `None` when the encoding exists but cannot be handled: the caller
-/// must leave the response completely untouched (headers included) rather
-/// than corrupt it.
-fn classify_content_encoding(
-    headers: &http::HeaderMap,
-) -> Option<ContentEncoding> {
-    // No header at all is the overwhelmingly common case and means the body
-    // is plain: `?` here would classify every uncompressed response as
-    // "unsupported" and skip the filter (2026-10-21 regression).
-    let Some(raw) = headers.get(http::header::CONTENT_ENCODING) else {
-        return Some(ContentEncoding::Plain);
-    };
-    let value = raw.to_str().ok()?.trim();
-    match value.to_ascii_lowercase().as_str() {
-        "" | "identity" => Some(ContentEncoding::Plain),
-        "gzip" | "x-gzip" => Some(ContentEncoding::Gzip),
-        "deflate" => Some(ContentEncoding::Deflate),
-        "br" => Some(ContentEncoding::Brotli),
-        "zstd" => Some(ContentEncoding::Zstd),
-        // Multi-value (`gzip, br`) or anything unknown: the bytes cannot be
-        // decoded independently, so the response is left untouched.
-        _ => None,
-    }
-}
 
 /// Makes the response headers consistent with a body that will be rewritten:
 /// the length can no longer be known up front, validators describing the old
@@ -315,7 +267,9 @@ impl ModifyResponseBody for SubFilterReplacer {
                 // back to the original compressed bytes with their
                 // `Content-Encoding` intact: the client can always decode
                 // the response, just without the replacement.
-                let Some(plaintext) = self.decompress(&raw) else {
+                let Some(plaintext) =
+                    self.encoding.decompress(&raw, MAX_SUB_FILTER_BYTES)
+                else {
                     warn!(
                         target: PLUGIN_ID,
                         encoding = ?self.encoding,
@@ -340,15 +294,17 @@ impl ModifyResponseBody for SubFilterReplacer {
                     *body = Some(raw.freeze());
                     return Ok(());
                 }
-                *body = Some(self.recompress(&data).unwrap_or_else(|_| {
-                    warn!(
-                        target: PLUGIN_ID,
-                        encoding = ?self.encoding,
-                        "failed to recompress the replaced body; \
-                         passing the compressed bytes through"
-                    );
-                    raw.clone().freeze()
-                }));
+                *body = Some(self.encoding.recompress(&data).unwrap_or_else(
+                    |_| {
+                        warn!(
+                            target: PLUGIN_ID,
+                            encoding = ?self.encoding,
+                            "failed to recompress the replaced body; \
+                             passing the compressed bytes through"
+                        );
+                        raw.clone().freeze()
+                    },
+                ));
                 Ok(())
             },
         }
@@ -386,85 +342,6 @@ impl SubFilterReplacer {
                 }
             }
         }
-    }
-    /// Decompresses the buffered bytes into plaintext, or `None` when the
-    /// stream cannot be decoded. `deflate` is ambiguous in the wild, so the
-    /// zlib-wrapped form is tried first and raw deflate second.
-    fn decompress(&self, raw: &[u8]) -> Option<Vec<u8>> {
-        // 有界读取防压缩炸弹：先按上限 +1 读取，超过即放弃解压。
-        // `read_to_end` alone would inflate the whole stream into memory
-        // before any size check — a few KiB of gzip could expand to
-        // gigabytes — so every decoder is capped at `MAX_SUB_FILTER_BYTES
-        // + 1` bytes; anything past the cap returns `None` and the caller
-        // passes the original compressed bytes through.
-        let decode = |decoder: &mut dyn Read| -> Option<Vec<u8>> {
-            let mut plaintext = Vec::new();
-            decoder
-                .take(MAX_SUB_FILTER_BYTES as u64 + 1)
-                .read_to_end(&mut plaintext)
-                .ok()?;
-            if plaintext.len() > MAX_SUB_FILTER_BYTES {
-                return None;
-            }
-            Some(plaintext)
-        };
-        match self.encoding {
-            ContentEncoding::Plain => Some(raw.to_vec()),
-            ContentEncoding::Gzip => decode(&mut GzDecoder::new(raw)),
-            ContentEncoding::Deflate => decode(&mut ZlibDecoder::new(raw))
-                .or_else(|| decode(&mut DeflateDecoder::new(raw))),
-            // A corrupt or truncated stream makes `read_to_end` fail; a
-            // `zstd` frame whose header cannot be parsed fails at
-            // `Decoder::new`. Both fall back to the original bytes.
-            ContentEncoding::Brotli => {
-                decode(&mut brotli::Decompressor::new(Cursor::new(raw), 4096))
-            },
-            ContentEncoding::Zstd => {
-                let mut decoder =
-                    zstd::stream::read::Decoder::new(Cursor::new(raw)).ok()?;
-                decode(&mut decoder)
-            },
-        }
-    }
-    /// Recompresses the replaced plaintext with the same algorithm the body
-    /// arrived with.
-    fn recompress(&self, plaintext: &[u8]) -> std::io::Result<Bytes> {
-        let bytes = match self.encoding {
-            ContentEncoding::Plain => plaintext.to_vec(),
-            ContentEncoding::Gzip => {
-                let mut encoder =
-                    GzEncoder::new(Vec::new(), Compression::default());
-                encoder.write_all(plaintext)?;
-                encoder.finish()?
-            },
-            ContentEncoding::Deflate => {
-                // flate2's `Zlib*` types are the zlib-wrapped `deflate`
-                // encoding; the raw form was handled by the decoder above.
-                let mut encoder =
-                    ZlibEncoder::new(Vec::new(), Compression::default());
-                encoder.write_all(plaintext)?;
-                encoder.finish()?
-            },
-            ContentEncoding::Brotli => {
-                // Quality 5 and the standard 22-bit window: the body is
-                // capped at 8 MiB, so a stronger setting buys little and
-                // costs CPU on every rewritten response.
-                let mut writer =
-                    brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
-                writer.write_all(plaintext)?;
-                // `into_inner` flushes the final block into the sink; the
-                // explicit flush keeps that independent of the internals.
-                writer.flush()?;
-                writer.into_inner()
-            },
-            ContentEncoding::Zstd => {
-                let mut encoder =
-                    zstd::stream::write::Encoder::new(Vec::new(), 3)?;
-                encoder.write_all(plaintext)?;
-                encoder.finish()?
-            },
-        };
-        Ok(Bytes::from(bytes))
     }
 }
 
@@ -661,7 +538,13 @@ register_plugin!("sub_filter", SubFilter);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::{
+        Compression,
+        read::{GzDecoder, ZlibDecoder},
+        write::{GzEncoder, ZlibEncoder},
+    };
     use pretty_assertions::assert_eq;
+    use std::io::{Cursor, Read, Write};
 
     /// A response without `Content-Encoding` is plain, not "unsupported":
     /// treating the missing header as `None` skipped the filter for every

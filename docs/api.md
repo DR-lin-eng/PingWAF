@@ -2533,9 +2533,9 @@ Patch semantics: omitted fields keep their current value.
 ```
 
 `waf_enabled` is the explicit engine switch (`true` default). With it off the
-data plane skips the WAF rule engine for the site — managed rules, custom
-rules and the monitor downgrades. It is not a master switch for the site's
-other protections: IP / geo access rules, bot protection, AI crawl control, CC
+data plane skips managed and custom rules, HTTP protection, automatic
+WAF bans and the monitor downgrades. Other protection layers still apply.
+IP / geo access rules, bot protection, AI crawl control, CC
 challenges, rate limiting, mTLS and basic auth are built independently and
 keep enforcing. `advanced_mode` raises the managed ruleset
 to the Strict level with body deep inspection. The three `monitor_*` lists
@@ -2601,6 +2601,59 @@ existing site preserves the historical one-hit, 600-second ban. Changing
 that behavior requires Agent 0.33.30 or newer on the site's serving nodes.
 Disabling automatic bans clears the site's WAF-originated bans and counters.
 
+#### `http_defense`
+
+Optional, per-site controls. Omitting this property preserves it, sending
+`{}` clears all five modules, and sending a populated object replaces the
+module set. Omitted modules are off. Every supplied module has a `mode` of
+`off`, `monitor` or `block`. The engine, site mode and global observation
+switch can lower enforcement. The four existing `auto_ban` fields remain
+independent at the API boundary.
+
+Pass `http_defense_if_updated_at` from the last GET. A stale value returns
+409. The example below is a trial configuration. Replace the timestamp with
+the site's current revision.
+
+```json
+{
+  "http_defense_if_updated_at": "2026-12-20T00:00:00Z",
+  "http_defense": {
+    "requests": {
+      "mode": "monitor", "method_policy": "deny",
+      "methods": ["TRACE", "TRACK", "CONNECT"], "content_types": []
+    },
+    "headers": {
+      "mode": "monitor",
+      "rules": [{ "name": "X-Deprecated-Client", "operator": "present", "value": "" }]
+    },
+    "challenge": {
+      "mode": "monitor", "window_secs": 60, "threshold": 5,
+      "duration_secs": 300, "unanswered_threshold": 0
+    },
+    "directory": {
+      "mode": "monitor", "window_secs": 60, "threshold": 30,
+      "duration_secs": 300, "distinct_paths": 15,
+      "ignore_static": true, "exclude_prefixes": ["/media"]
+    },
+    "errors": { "mode": "monitor", "include_success": false }
+  }
+}
+```
+
+| Module | Validation and matching |
+|---|---|
+| `requests` | `method_policy` accepts `allow` or `deny`. Up to 32 unique uppercase method tokens of 1–32 bytes. Active allow lists require a method. With `deny`, an empty list requires a media type. Up to 24 distinct type/subtype values, each at most 127 bytes. Omit parameters and wildcards. The optional list covers POST, PUT and PATCH. |
+| `headers` | Up to 32 rules. The name must be a valid header token of at most 96 bytes. `present` and `missing` require an empty value. `equals`, `prefix` and `contains` require 1–256 printable ASCII bytes. Authorization, Proxy-Authorization, Cookie, X-API-Key, API-Key, X-Auth-Token and X-Access-Token support presence checks only. Any matching occurrence triggers the filter. |
+| `challenge` | `threshold` 1–100, `window_secs` 1–600, `duration_secs` 1–86400. `unanswered_threshold` is 0 or 3–200. When enabled it requires a window of at least 15 seconds and allows at least 10 seconds to solve. |
+| `directory` | `threshold` 2–256 and `distinct_paths` 2 through the threshold. Same window and duration ranges. Up to 32 distinct canonical path prefixes, each at most 256 bytes, with no trailing slash. `ignore_static` excludes common static suffixes from 404 counting. |
+| `errors` | `include_success` is a boolean. See [body limits and handling](user-guide.md#http-protection). |
+
+GET and PUT return read-only `http_defense_nodes` counts for fresh site
+heartbeats in the last three minutes. `reporting: 0` means unknown support.
+Older agents ignore this optional configuration. No new database migration
+is required. The server stores the HTTP extension in the existing site
+auto-ban JSON object while keeping its legacy fields readable.
+
 **Response (200)** — the same fields on `GET` and `PUT`:
 
 ```json
@@ -2614,6 +2667,8 @@ Disabling automatic bans clears the site's WAF-originated bans and counters.
   "monitor_managed_rules": ["930120"],
   "body_stage_timeout_secs": 30,
   "auto_ban": { "enabled": false, "window_secs": 60, "threshold": 5, "duration_secs": 300 },
+  "http_defense": {},
+  "http_defense_nodes": { "reporting": 1, "supported": 1 },
   "created_at": "2025-01-01T00:00:00Z",
   "updated_at": "2025-01-01T00:00:00Z"
 }

@@ -52,6 +52,7 @@ pub(super) struct SiteContext {
     /// in block mode are skipped once the site leaves it (monitor/off) so a
     /// mode switch is never overridden by stale edge refusals.
     pub(super) waf_auto_ban_enforcing: bool,
+    pub(super) http_defense: Option<defense::Policy>,
     /// Site-level deep body inspection (advanced mode): inspect request
     /// bodies even when the plugin-level `inspect_body` switch is off.
     pub(super) inspect_body: bool,
@@ -126,6 +127,7 @@ impl SiteContext {
             basic_auth,
             paused: site_rules.is_paused(),
             observation_mode: site_rules.observation_mode,
+            http_defense: defense::Policy::build(site_rules),
             waf_auto_ban_enforcing: waf_cfg.is_some_and(|cfg| {
                 cfg.enabled
                     && cfg.mode == CacheWafMode::Block

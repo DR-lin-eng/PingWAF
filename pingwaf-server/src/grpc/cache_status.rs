@@ -20,6 +20,13 @@ use serde::Serialize;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+/// Counts fresh reports only. No report must not be shown as full coverage.
+#[derive(Debug, Default, Serialize, PartialEq)]
+pub struct DefenseNodes {
+    pub reporting: usize,
+    pub supported: usize,
+}
+
 /// Aggregated cache usage of one site across every edge that reported it.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct SiteCacheStatus {
@@ -57,6 +64,7 @@ struct Report {
     adaptive_cc: Option<pingwaf_proto::control_plane::AdaptiveCcStatus>,
     url_cc: Vec<pingwaf_proto::UrlCcStatus>,
     url_admission_supported: bool,
+    http_defense_supported: bool,
     domain: String,
     disk_bytes: u64,
     quota_bytes: u64,
@@ -112,6 +120,7 @@ impl CacheStatusRegistry {
                     domain: status.domain.clone(),
                     adaptive_cc: status.adaptive_cc,
                     url_admission_supported: status.url_admission_supported,
+                    http_defense_supported: status.http_defense_supported,
                     url_cc: status
                         .url_cc
                         .iter()
@@ -171,6 +180,19 @@ impl CacheStatusRegistry {
             "signals": pingwaf_proto::cc_signal::labels(sample.signal_flags),
             "last_signals": pingwaf_proto::cc_signal::labels(sample.last_pressure_flags),
         })).collect()
+    }
+
+    pub async fn defense_nodes(&self, site_id: Uuid) -> DefenseNodes {
+        let cutoff = Utc::now() - chrono::Duration::minutes(3);
+        let inner = self.inner.read().await;
+        let mut nodes = DefenseNodes::default();
+        for (_, report) in inner.sites.get(&site_id).into_iter().flatten() {
+            if report.reported_at >= cutoff {
+                nodes.reporting += 1;
+                nodes.supported += usize::from(report.http_defense_supported);
+            }
+        }
+        nodes
     }
 
     // Reports carry only bounded counters. Never attach an old row's
@@ -363,8 +385,49 @@ mod tests {
             adaptive_cc: None,
             url_cc: Vec::new(),
             url_admission_supported: false,
+            http_defense_supported: false,
             tls_client_hello: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn defense_coverage_excludes_stale_and_unrelated_reports() {
+        let cache = CacheStatusRegistry::new();
+        let site = Uuid::new_v4();
+        let legacy = Uuid::new_v4();
+        let mut report = status(site, "a.test", 0, 0);
+        assert_eq!(cache.defense_nodes(site).await, DefenseNodes::default());
+        cache.record_heartbeat(legacy, &[report.clone()]).await;
+        report.http_defense_supported = true;
+        cache.record_heartbeat(Uuid::new_v4(), &[report]).await;
+        assert_eq!(
+            cache.defense_nodes(site).await,
+            DefenseNodes {
+                reporting: 2,
+                supported: 1
+            }
+        );
+        cache
+            .inner
+            .write()
+            .await
+            .sites
+            .get_mut(&site)
+            .unwrap()
+            .get_mut(&legacy)
+            .unwrap()
+            .reported_at = Utc::now() - chrono::Duration::minutes(4);
+        assert_eq!(
+            cache.defense_nodes(site).await,
+            DefenseNodes {
+                reporting: 1,
+                supported: 1
+            }
+        );
+        assert_eq!(
+            cache.defense_nodes(Uuid::new_v4()).await,
+            DefenseNodes::default()
+        );
     }
 
     #[tokio::test]

@@ -38,6 +38,9 @@ pub struct Model {
     /// is read as "use the default" so an out-of-band row cannot disable the
     /// bound altogether.
     pub body_stage_timeout_secs: i32,
+    /// Per-site enforcement policy. Keep the original four auto-ban
+    /// properties at the top level for older control planes. The optional
+    /// HTTP controls are stored under the "http_defense" extension.
     pub auto_ban: Json,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,

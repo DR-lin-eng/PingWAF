@@ -178,6 +178,7 @@ impl RuleCache {
                 .unwrap_or_default();
             out.push(proto::SiteStatus {
                 url_admission_supported: true,
+                http_defense_supported: true,
                 url_cc,
                 tls_client_hello: self
                     .hello

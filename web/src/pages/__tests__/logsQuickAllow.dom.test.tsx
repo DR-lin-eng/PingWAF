@@ -176,3 +176,10 @@ it('shows the resolved related rule name when editing a saved exception', async 
   expect(toggle?.parentElement?.textContent).toContain('pages.waf.ruleExceptionEnabled')
   expect(toggle?.hasAttribute('aria-describedby')).toBe(false)
 })
+
+it('opens HTTP protection instead of offering a custom rule exception for an error response', async () => {
+  const quickAllow = await openEvent({ rule_id: 'error-disclosure', event_type: 'waf' })
+  expect(quickAllow).toBeNull()
+  expect(document.querySelector('a[title="error-disclosure"]')?.getAttribute('href'))
+    .toBe('/sites/site-1/security/protection?tab=http')
+})

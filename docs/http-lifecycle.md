@@ -99,15 +99,27 @@ in this order and **the first one that answers ends the request**:
 
 | # | Check | Configured under | Behaviour |
 | --- | --- | --- | --- |
-| 1 | Paused site | Sites list | A paused site answers with the pause page immediately — nothing else runs. |
-| 2 | mTLS client certificate | Site → SSL/TLS | Missing or invalid client certificate → blocked (site-level enforcement; the TLS listener only checks the union CA). |
-| 3 | IP & geo access rules | Site → Security → Access control | First match wins. Actions: `block`, `allow`, `challenge`, `js_challenge`, or `basic_auth` (deferred to step 4). |
-| 4 | Basic Auth | Site → Security → Access control | Site-wide or triggered by an IP/geo rule. Repeats get a small delay; failures get the `401` page. `hide_credentials` strips the `Authorization` header before proxying. |
-| 5 | Bot protection | Site → Security → Bot | User-agent classification: pass, deny (block page) or log-only. |
-| 6 | Rate limiting | Site → Security → Rate limiting | Fixed-window counters per rule (IP, host, path, header, cookie…). Over the threshold: the rule's action, `challenge` issuing a clearance cookie when configured. |
-| 7 | WAF engine | Site → Security → WAF | Rule inspection (signatures + expressions + anomaly score). Verdicts: pass, monitor (log only), block, challenge. |
+| 1 | Paused site, fail-closed protection and active dynamic bans | Site status and access control | Stops before path exceptions. Manual bans remain active in observation mode. |
+| 2 | mTLS client certificate | Site → SSL/TLS | Reject missing or invalid client certificates. |
+| 3 | IP and geo rules | Site → Security → Access control | Apply the first matching access decision. Defer Basic authentication to step 5. |
+| 4 | Method, media type and request headers | Site → Web protection → HTTP protection | Check the original header map before credential stripping. A denial counts once toward the WAF auto-ban threshold. |
+| 5 | Basic Auth | Site → Security → Access control | Authenticate the request and optionally strip the Authorization header before proxying. |
+| 6 | AI crawlers, Bot and adaptive CC | Site → Security | Check the applicable site and URL budgets and issue a waiting page, a challenge or a refusal when required. |
+| 7 | Explicit rate limits | Site → Security → Rate limiting | Check request and response-based rules. |
+| 8 | WAF engine | Site → Web protection | Inspect signatures, expressions and scores. Staged request bodies may deliver the final verdict. |
 
-The WAF engine (step 7) verdict is governed by a **mode**; sites and rules share
+Directory scanning uses the final origin response hook. Only selected GET
+or HEAD requests that end in a real upstream 404 count. A cache hit cannot
+spend this quota. A temporary ban affects subsequent requests. Challenge
+issuers and the verification endpoint share the site's challenge counters.
+
+The sensitive error filter installs a per-request response plan. On the
+origin path, enforcement marks eligible responses uncacheable. On the
+downstream path, including existing cache hits, it checks the body before
+client delivery. It works independently of access-log capacity. Inspected
+bodies do not enter the log preview. See [HTTP protection](user-guide.md#http-protection).
+
+The WAF engine (step 8) verdict is governed by a **mode**; sites and rules share
 the same three API values:
 
 | Mode (API value) | Behaviour |
@@ -132,10 +144,10 @@ a repair never starts blocking traffic that site was serving unfiltered.
 Two cross-cutting behaviours are worth remembering:
 
 - **Observation mode** (Site → Security → WAF) downgrades every block/challenge
-  from steps 3, 5, 6 and 7 to a recorded "would have blocked" event. What it
+  from steps 3, 4, 6, 7 and 8 to a recorded "would have blocked" event. What it
   does **not** downgrade: paused sites, mTLS and Basic Auth — these are
   enforced configuration, not detections.
-- Failures at steps 1–6 are answered directly with generated pages; they never
+- Failures at steps 1–7 are answered directly with generated pages; they never
   reach the error page plugin (see [stage 6](#stages-in-detail)), so the
   custom error pages do not replace WAF block/challenge pages.
 

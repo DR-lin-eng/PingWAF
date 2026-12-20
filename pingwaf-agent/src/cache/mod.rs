@@ -19,6 +19,9 @@ use pingwaf_proto::control_plane as proto;
 pub mod adaptive;
 pub mod assets;
 mod auto_ban;
+mod defense;
+pub use defense::{DefenseHit, DefenseKind, DefenseSignal};
+pub use proto::{HttpDefense, HttpHeaderRule};
 mod persist;
 pub mod url_cc;
 
@@ -161,6 +164,9 @@ fn effective_auto_ban(site: &SiteRules) -> Option<proto::WafAutoBan> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockedIpEntry {
+    /// Machine-readable ownership. A manual reason can look like a rule name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defense: Option<DefenseKind>,
     pub ip: String,
     pub site_id: String,
     pub reason: String,
@@ -299,6 +305,7 @@ pub struct RuleCache {
     /// Dynamically blocked IPs: key = "site_id:ip"
     blocked_ips: DashMap<String, BlockedIpEntry>,
     waf_auto_ban_counters: Mutex<AutoBanCounters>,
+    defense_counters: defense::Counters,
     /// Secondary index over the CIDR entries of `blocked_ips`, keyed by site
     /// id, with the nets pre-parsed. The lookup slow path walks only this —
     /// per-site and parse-free — instead of scanning the whole map.
@@ -358,6 +365,7 @@ impl RuleCache {
             hello: DashMap::new(),
             blocked_ips: DashMap::new(),
             waf_auto_ban_counters: Mutex::new(AutoBanCounters::default()),
+            defense_counters: defense::Counters::default(),
             cidr_index: DashMap::new(),
             cache_dir: cache_dir.clone(),
             agent_id,

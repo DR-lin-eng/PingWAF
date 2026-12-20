@@ -178,7 +178,7 @@ fn update_from_site_config_removes_deleted_sites() {
 }
 
 #[test]
-fn incremental_bundle_preserves_site_timeout() {
+fn incremental_bundle_preserves_site_identity_and_timeout() {
     let dir = tempfile::tempdir().unwrap();
     let cache =
         RuleCache::new(dir.path().to_path_buf(), "test".to_string()).unwrap();
@@ -189,19 +189,19 @@ fn incremental_bundle_preserves_site_timeout() {
                 id: "site-1".to_string(),
                 name: "example".to_string(),
                 domain: "example.com".to_string(),
-                alternate_domains: Vec::new(),
-                status: 0,
+                alternate_domains: vec!["www.example.com".into()],
+                status: 1,
                 rules: Some(proto::RuleBundle {
                     site_id: "site-1".to_string(),
                     config_hash: "hash-1".to_string(),
                     ..Default::default()
                 }),
-                trust_proxy_headers: false,
-                trusted_header: String::new(),
+                trust_proxy_headers: true,
+                trusted_header: "x-real-ip".into(),
                 trust_last_hop: false,
-                trusted_proxy_ranges: Vec::new(),
+                trusted_proxy_ranges: vec!["192.0.2.1/32".into()],
                 downstream_timeout_secs: 180,
-                forwarded_headers: 0,
+                forwarded_headers: 2,
             }],
             ..Default::default()
         })
@@ -221,6 +221,20 @@ fn incremental_bundle_preserves_site_timeout() {
         180,
         "a rule-only sync must not reset the site-level timeout"
     );
+    let rules = cache.get_site_rules("www.example.com").unwrap();
+    assert!(rules.is_paused());
+    assert!(rules.proxy_trust.enabled);
+    assert_eq!(rules.proxy_trust.header, "x-real-ip");
+    assert_eq!(rules.proxy_trust.trusted_ranges, ["192.0.2.1/32"]);
+    assert!(matches!(
+        rules.forwarded_headers,
+        Some(ForwardedHeadersMode::Replace)
+    ));
+    assert!(Arc::ptr_eq(
+        &rules,
+        &cache.get_site_rules("example.com").unwrap()
+    ));
+    assert!(cache.get_site_rules("").is_none());
 }
 
 #[test]

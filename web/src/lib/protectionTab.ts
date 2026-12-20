@@ -2,7 +2,7 @@
  * Tab vocabulary for the site's Web-protection page.
  *
  * The page was reorganised (UX-09) from the old `settings | managed | custom |
- * cc | paths` shape into six entries that follow the operator's mental model:
+ * cc | paths` shape into entries that follow the operator's mental model:
  * the overview first, then the engine and detection controls, then the three
  * enforcement surfaces. `?tab=` stays the deep-link contract, so old values are
  * translated instead of dropped.
@@ -10,6 +10,7 @@
 export type ProtectionTab =
   | 'overview'
   | 'engine'
+  | 'http'
   | 'managed'
   | 'custom'
   | 'paths'
@@ -24,6 +25,7 @@ export type ProtectionTab =
 export const PROTECTION_TABS: ProtectionTab[] = [
   'overview',
   'engine',
+  'http',
   'managed',
   'custom',
   'paths',

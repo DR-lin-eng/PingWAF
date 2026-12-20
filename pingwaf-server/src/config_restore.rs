@@ -636,6 +636,13 @@ fn sanitise_restored_row(table: &str, row: &mut Value) -> RowSanitisation {
             RowSanitisation::Rewritten("removed invalid node exceptions")
         },
         "waf_settings" => {
+            if row.get("auto_ban").is_some_and(|value| {
+                crate::api::waf_settings::read_http_defense(value).is_none()
+            }) {
+                return RowSanitisation::Skip(
+                    "invalid HTTP defense settings".into(),
+                );
+            }
             let policy = row.get("auto_ban").cloned().and_then(|value| {
                 serde_json::from_value::<pingwaf_proto::WafAutoBan>(value).ok()
             });
@@ -1488,6 +1495,29 @@ mod tests {
     fn certificate_tables_are_the_only_key_match_checks() {
         assert!(is_certificate_table("site_certificates"));
         assert!(!is_certificate_table("visitor_passkeys"));
+    }
+
+    #[test]
+    fn restore_validates_http_settings_without_changing_legacy_options() {
+        let mut row =
+            json!({"auto_ban":pingwaf_proto::WafAutoBan::RECOMMENDED});
+        let previous = row.clone();
+        assert_eq!(
+            RowSanitisation::Keep,
+            sanitise_restored_row("waf_settings", &mut row)
+        );
+        assert_eq!(row, previous);
+        row["auto_ban"]["http_defense"] =
+            json!({"errors":{"mode":"block","include_success":false}});
+        assert_eq!(
+            RowSanitisation::Keep,
+            sanitise_restored_row("waf_settings", &mut row)
+        );
+        row["auto_ban"]["http_defense"]["errors"]["mode"] = json!("anything");
+        assert!(matches!(
+            sanitise_restored_row("waf_settings", &mut row),
+            RowSanitisation::Skip(_)
+        ));
     }
 
     fn rule_row(action: &str, mode: &str, expression: &str) -> Value {

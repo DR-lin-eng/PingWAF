@@ -299,6 +299,7 @@ message SiteStatus {
   repeated UrlCcStatus url_cc = 16;
   // Report even when an old-format fallback contains no enabled rules.
   bool url_admission_supported = 17;
+  bool http_defense_supported = 18;
 }
 
 // Last completed sampling window at this edge. Counters contain no addresses.
@@ -1009,6 +1010,59 @@ message WafConfig {
   // scoped exception as an unconditional WAF allow.
   repeated WafRuleException rule_exceptions = 47;
   string crs_mode = 48; // empty/off, monitor, block
+  // Optional controls are never translated into broader legacy rules.
+  HttpDefense http_defense = 49;
+}
+
+// Each module is independent. Missing means off. The WAF and observation
+// switches can only lower the effective mode of a module.
+message HttpDefense {
+  HttpRequestFilter requests = 1;
+  HttpHeaderFilter headers = 2;
+  ChallengeAbuse challenge = 3;
+  DirectoryScan directory = 4;
+  ErrorShield errors = 5;
+}
+
+message HttpRequestFilter {
+  string mode = 1;
+  string method_policy = 2;  // allow or deny
+  repeated string methods = 3;
+  repeated string content_types = 4; // optional allow list for POST, PUT, PATCH
+}
+
+message HttpHeaderFilter {
+  string mode = 1;
+  repeated HttpHeaderRule rules = 2;
+}
+
+message HttpHeaderRule {
+  string name = 1;
+  string operator = 2; // present, missing, equals, contains, prefix
+  string value = 3;
+}
+
+message ChallengeAbuse {
+  string mode = 1;
+  uint32 window_secs = 2;
+  uint32 threshold = 3; // failed submissions for a live challenge
+  uint32 duration_secs = 4;
+  uint32 unanswered_threshold = 5; // optional repeated issuance, 0 disables
+}
+
+message DirectoryScan {
+  string mode = 1;
+  uint32 window_secs = 2;
+  uint32 threshold = 3;
+  uint32 duration_secs = 4;
+  uint32 distinct_paths = 5;
+  bool ignore_static = 6;
+  repeated string exclude_prefixes = 7;
+}
+
+message ErrorShield {
+  string mode = 1;
+  bool include_success = 2;
 }
 
 message WafAutoBan {

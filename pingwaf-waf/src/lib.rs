@@ -10,6 +10,7 @@
 
 pub mod crs;
 pub mod engine;
+pub mod error_disclosure;
 pub mod normalize;
 pub mod rules;
 pub mod score;

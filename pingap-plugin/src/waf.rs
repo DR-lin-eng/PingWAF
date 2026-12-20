@@ -30,6 +30,8 @@ mod body;
 mod bots;
 mod clearance;
 mod configuration;
+mod defense;
+pub(crate) use defense::challenge_signal;
 mod events;
 mod exceptions;
 mod headers;
@@ -291,6 +293,7 @@ impl Plugin for WafPlugin {
         if let Some(result) = request.check_rate_limits(session, ctx) {
             return Ok(result);
         }
+        request.track_defense(ctx);
         request.inspect(session, ctx)
     }
 
