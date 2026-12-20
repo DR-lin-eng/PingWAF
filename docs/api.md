@@ -5226,10 +5226,29 @@ maximum is 1,000,000 for in-flight requests and 10,000,000 otherwise.
 `monitor` logs, `throttle` returns 429, and `challenge` asks eligible HTML
 navigations for browser verification. Other excess requests get 429 with
 `Retry-After` and a JSON body for API clients. Verified clearance skips
-adaptive challenges and the challenge-mode IP quota. Aggregate ceilings
-and throttle-mode hard limits remain in force. Global observation, CC
+adaptive challenges and the challenge-mode per-IP minute and burst limits.
+Aggregate ceilings, waiting rooms, error cooldowns and throttle-mode
+limits remain in force. Global observation, CC
 path exemptions and reporting exceptions with `skip_cc` are respected.
 Existing site gates and explicit rate rules still operate independently.
+
+Omit an optional object to disable that control.
+
+| Object | Fields and accepted values | Behavior |
+|---|---|---|
+| `ip_burst` | `requests` 1–100000, `window_secs` 1–60, `cooldown_secs` 0–3600 | Continuous refill. Retries do not extend a cooldown. |
+| `error_limit` | `status_codes` 1–16 distinct 4xx codes, `threshold` 1–100000, `window_secs` 1–600, `cooldown_secs` 1–3600, `include_basic_auth` boolean | Counts selected final upstream responses. Counting failed Basic credentials requires 401 in the list. |
+| `waiting_room` | `active_ips` 1–4096, `idle_secs` 5–3600, `queue_size` 1–8192 | Requires `method` set to `GET`. Queued IPs consume no origin QPS or in-flight capacity. |
+
+These fields are
+implemented by current agents and are reported as `admission_supported` in
+`url-status`; older agents keep the legacy base rule and must be upgraded
+before enforcement.
+
+Custom WAF rules may use `http.request.body.file_ext` with `eq` or `in` to
+match the final extension in multipart file headers. The API accepts this
+field only for a custom `block` action. It is inspected after bounded body
+staging and never grants an allow or challenge bypass.
 
 `base_difficulty`/`max_difficulty` drive adaptive proof of work: the difficulty
 starts at the base and rises per host+IP with failed verifications and with

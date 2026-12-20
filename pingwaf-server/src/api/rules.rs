@@ -22,7 +22,7 @@ use crate::api::common::{
 use crate::api::error::ApiError;
 use crate::api::sites::touch_site;
 use crate::api::state::AppState;
-use crate::api::validation::validate_expression;
+use crate::api::validation::validate_waf_expression;
 use crate::auth::AuthUser;
 use crate::grpc::notify_config_changed;
 use crate::models::{action, mode, rule, rule_groups};
@@ -300,7 +300,7 @@ pub(crate) fn validate_rule(
     // The length ceiling and the parser live in `validation`, shared with the
     // rate-limit and certificate paths: one implementation, so an update path
     // cannot drift away from its create counterpart (2026-10-19 audit).
-    validate_expression(expression)?;
+    validate_waf_expression(expression, rule_action)?;
     if !action::is_valid(rule_action) {
         return Err(ApiError::BadRequest(format!(
             "unknown action '{rule_action}'"
@@ -729,6 +729,14 @@ async fn update_rule(
     // Effective values for the combination check: a PATCH that changes only one
     // side must still be validated against the stored other side.
     let is_exception = row.skip_rule_id.is_some();
+    if payload.expression.is_some() || payload.action.is_some() {
+        validate_waf_expression(
+            non_empty(&payload.expression)
+                .as_deref()
+                .unwrap_or(&row.expression),
+            non_empty(&payload.action).as_deref().unwrap_or(&row.action),
+        )?;
+    }
     let mut effective_action = row.action.clone();
     let mut effective_mode = row.mode.clone();
     let mut active: rule::ActiveModel = row.into();
@@ -745,10 +753,6 @@ async fn update_rule(
         active.description = Set(non_empty(&Some(description)));
     }
     if let Some(expression) = non_empty(&payload.expression) {
-        // Same gate as create: an unparsable expression is dropped by the data
-        // plane, which used to let an update turn a working rule into a
-        // silently disabled one (2026-10-19 audit, D04).
-        validate_expression(&expression)?;
         active.expression = Set(expression);
     }
     if let Some(rule_action) = non_empty(&payload.action) {

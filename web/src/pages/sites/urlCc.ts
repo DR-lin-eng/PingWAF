@@ -17,6 +17,14 @@ export function newUrlRule(row?: HotPath): UrlCcRule {
   }
 }
 
+export function hasAdmission(rule: UrlCcRule) {
+  return !!(rule.ip_burst || rule.error_limit || rule.waiting_room)
+}
+
+function inRange(n: number, min: number, max: number) {
+  return Number.isInteger(n) && n >= min && n <= max
+}
+
 export function validateUrlRule(rule: UrlCcRule, rules: UrlCcRule[], index: number) {
   if (!rule.name.trim() || bytes(rule.name) > 100 || /\p{Cc}/u.test(rule.name)) return 'invalidName'
   const p = rule.path
@@ -25,7 +33,25 @@ export function validateUrlRule(rule: UrlCcRule, rules: UrlCcRule[], index: numb
       (rule.match_type === 'prefix' && p !== '/' && p.endsWith('/'))) return 'invalidPath'
   if (!methods.includes(rule.method) || !['exact', 'prefix'].includes(rule.match_type) ||
       !['throttle', 'monitor', 'challenge'].includes(rule.mode)) return 'invalidRule'
-  if (budgets.every(key => rule[key] === 0) || budgets.some(key =>
+  const { ip_burst: burst, error_limit: errors, waiting_room: room } = rule
+  if (burst && (!inRange(burst.requests, 1, 100_000) || !inRange(burst.window_secs, 1, 60) ||
+    !inRange(burst.cooldown_secs, 0, 3600))) return 'invalidBurst'
+  if (errors) {
+    const codes = errors.status_codes
+    if (!inRange(codes.length, 1, 16) || codes.some(code => !inRange(code, 400, 499)) ||
+      new Set(codes).size !== codes.length || (errors.include_basic_auth && !codes.includes(401))) return 'invalidCodes'
+    if (!inRange(errors.threshold, 1, 100_000) || !inRange(errors.window_secs, 1, 600) ||
+      !inRange(errors.cooldown_secs, 1, 3600)) return 'invalidErrors'
+  }
+  if (room) {
+    if (rule.method !== 'GET') return 'roomMethod'
+    if (!inRange(room.active_ips, 1, 4096) || !inRange(room.idle_secs, 5, 3600) ||
+      !inRange(room.queue_size, 1, 8192)) return 'invalidRoom'
+    const slots = rules.reduce((sum, r, i) => i === index || !r.waiting_room
+      ? sum : sum + r.waiting_room.active_ips + r.waiting_room.queue_size, 0)
+    if (slots + room.active_ips + room.queue_size > 16_384) return 'tooManySlots'
+  }
+  if ((!hasAdmission(rule) && budgets.every(key => rule[key] === 0)) || budgets.some(key =>
     !Number.isInteger(rule[key]) || rule[key] < 0 || rule[key] > (key === 'max_inflight' ? 1_000_000 : 10_000_000),
   )) return 'invalidBudget'
   if (rules.some((r, i) => i !== index && urlScope(r) === urlScope(rule))) return 'duplicate'

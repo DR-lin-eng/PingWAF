@@ -2076,6 +2076,40 @@ site's aliases. Changing query parameters never resets a quota.
   configuration and revert that migration before downgrading older binaries.
   [API fields and example](api.md#url-cc-rules).
 
+#### Peak traffic controls
+
+Upgrade all edges and check their reported capabilities before enabling
+these options. They are off by default. Start in monitor mode and verify
+the client IPs in the events, especially behind a trusted proxy.
+
+- **Per-IP bursts** refill continuously. Retries during cooldown do not
+  extend it. In challenge mode, valid clearance skips both the per-IP
+  minute and burst limits. Aggregate limits, waiting rooms and error
+  cooldowns still apply.
+- **Error limits** count selected final upstream 4xx responses per IP.
+  Cache hits and edge-generated errors do not contribute. With 401
+  selected, you can also count failed Basic credentials. An initial
+  authentication prompt without credentials does not count.
+- **Waiting rooms** require a GET rule and admit source IPs in arrival
+  order. A 2xx or 3xx response renews a seat until its idle timeout.
+  Queued requests use no origin QPS or in-flight slots. Browser navigations
+  get a waiting page. API clients get JSON with HTTP 429 and `Retry-After`.
+
+#### Upload protection
+
+In **Sites → Protection → Custom rules**, select **Upload protection**
+and replace `/upload` with the actual path. Start in monitor mode and
+review events before enforcing the block action.
+
+```text
+http.request.uri.path eq "/upload" and http.request.body.file_ext in {"php" "jsp" "phar"}
+```
+
+The field matches the final extension in a multipart file header using
+`eq` or `in`. It ignores filenames in query parameters, ordinary form
+values and file contents. Inspection is bounded by the request body,
+decompression and multipart part limits.
+
 ## Bot Protection
 
 In **Sites → Bot protection**, enable the detectors independently. Choose log mode first to check which clients match. The verified crawler IP group, DNS checks and UA whitelist continue to apply. A UA claim alone is weak evidence of identity.

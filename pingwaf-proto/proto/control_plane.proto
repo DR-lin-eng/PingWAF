@@ -297,6 +297,8 @@ message SiteStatus {
   // Latest observed direct TLS cipher digest, only when explicitly enabled.
   string tls_client_hello = 15;
   repeated UrlCcStatus url_cc = 16;
+  // Report even when an old-format fallback contains no enabled rules.
+  bool url_admission_supported = 17;
 }
 
 // Last completed sampling window at this edge. Counters contain no addresses.
@@ -349,6 +351,34 @@ message UrlCcRule {
   uint32 max_rps = 8;
   uint32 max_inflight = 9;
   uint32 min_rps = 10;     // start adaptive evaluation, zero disables it
+  UrlCcBurst ip_burst = 11;
+  UrlCcWaitingRoom waiting_room = 12;
+  UrlCcErrors error_limit = 13;
+}
+
+// Count only selected upstream client errors and (when requested) explicit
+// failed credentials at the edge. No usernames or header values are keys.
+message UrlCcErrors {
+  repeated uint32 status_codes = 1;
+  uint32 threshold = 2;
+  uint32 window_secs = 3;
+  uint32 cooldown_secs = 4;
+  bool include_basic_auth = 5;
+}
+
+// Per-source token bucket. Cooldown starts once on exhaustion and is
+// never stretched by requests that arrive during the cooldown.
+message UrlCcBurst {
+  uint32 requests = 1;
+  uint32 window_secs = 2;
+  uint32 cooldown_secs = 3;
+}
+
+// Activity is keyed by the resolved client IP, never by query or UA.
+message UrlCcWaitingRoom {
+  uint32 active_ips = 1;
+  uint32 idle_secs = 2;
+  uint32 queue_size = 3;
 }
 
 message UrlCcPolicy {
@@ -356,6 +386,9 @@ message UrlCcPolicy {
   repeated UrlCcRule rules = 2;
   uint32 latency_ms = 3;
   uint32 error_percent = 4;
+  // Only present for policies with optional admission settings. Older agents and
+  // disk readers use the original, index-aligned base rules in field 2.
+  repeated UrlCcRule admission_rules = 5;
 }
 
 // Index refers to this exact policy revision. No request URLs or addresses.
@@ -368,6 +401,17 @@ message UrlCcStatus {
   uint64 inflight_hits = 6;
   uint64 adaptive_hits = 7;
   int64 last_hit_at = 8; // Unix seconds, also covers fixed-limit matches
+  uint64 error_hits = 9;
+  uint64 burst_hits = 10;
+  uint64 cooldown_hits = 11;
+  uint64 waiting_hits = 12;
+  uint64 queue_full_hits = 13;
+  uint32 active_ips = 14;
+  uint32 waiting_ips = 15;
+  uint64 admitted_from_queue = 16;
+  uint64 origin_errors = 17;
+  uint64 basic_auth_failures = 18;
+  uint64 error_cooldowns = 19;
 }
 
 message AutomationException {

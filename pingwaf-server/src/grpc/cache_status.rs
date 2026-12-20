@@ -56,6 +56,7 @@ struct Report {
     tls_client_hello: Option<String>,
     adaptive_cc: Option<pingwaf_proto::control_plane::AdaptiveCcStatus>,
     url_cc: Vec<pingwaf_proto::UrlCcStatus>,
+    url_admission_supported: bool,
     domain: String,
     disk_bytes: u64,
     quota_bytes: u64,
@@ -110,6 +111,7 @@ impl CacheStatusRegistry {
                 Report {
                     domain: status.domain.clone(),
                     adaptive_cc: status.adaptive_cc,
+                    url_admission_supported: status.url_admission_supported,
                     url_cc: status
                         .url_cc
                         .iter()
@@ -179,6 +181,10 @@ impl CacheStatusRegistry {
         policy: &pingwaf_proto::UrlCcPolicy,
     ) -> Vec<serde_json::Value> {
         let cutoff = Utc::now() - chrono::Duration::minutes(3);
+        let needs_admission = policy
+            .effective_rules()
+            .iter()
+            .any(|r| r.enabled && r.has_admission());
         let mut reports: Vec<_> = {
             let inner = self.inner.read().await;
             inner
@@ -187,15 +193,24 @@ impl CacheStatusRegistry {
                 .into_iter()
                 .flatten()
                 .filter(|(_, r)| {
-                    r.reported_at >= cutoff && !r.url_cc.is_empty()
+                    r.reported_at >= cutoff
+                        && (!r.url_cc.is_empty()
+                            || (needs_admission && !r.url_admission_supported))
                 })
-                .map(|(id, r)| (*id, r.reported_at, r.url_cc.clone()))
+                .map(|(id, r)| {
+                    (
+                        *id,
+                        r.reported_at,
+                        r.url_cc.clone(),
+                        r.url_admission_supported,
+                    )
+                })
                 .collect()
         };
-        reports.sort_by_key(|(id, _, _)| *id);
+        reports.sort_by_key(|(id, _, _, _)| *id);
         // Names come from the current saved policy rather than the wire.
         let keys: Vec<_> = policy
-            .rules
+            .effective_rules()
             .iter()
             .map(|rule| {
                 pingwaf_waf::url_cc_event_id(
@@ -206,11 +221,11 @@ impl CacheStatusRegistry {
             })
             .collect();
         let mut result = Vec::new();
-        for (id, reported_at, rows) in reports {
+        for (id, reported_at, rows, supported) in reports {
             let mut items = Vec::new();
             for row in rows {
                 let i = row.rule_index as usize;
-                let Some(rule) = policy.rules.get(i) else {
+                let Some(rule) = policy.effective_rules().get(i) else {
                     continue;
                 };
                 if row.revision != policy.revision || !rule.enabled {
@@ -232,9 +247,9 @@ impl CacheStatusRegistry {
                 value["match_type"] = serde_json::json!(rule.match_type);
                 items.push(value);
             }
-            if !items.is_empty() {
+            if !items.is_empty() || (needs_admission && !supported) {
                 result.push(serde_json::json!({
-                    "agent_id":id,"reported_at":reported_at,"items":items
+                    "agent_id":id,"reported_at":reported_at,"items":items,"admission_supported":supported
                 }));
             }
         }
@@ -347,6 +362,7 @@ mod tests {
             certificate_id: String::new(),
             adaptive_cc: None,
             url_cc: Vec::new(),
+            url_admission_supported: false,
             tls_client_hello: String::new(),
         }
     }
@@ -419,6 +435,34 @@ mod tests {
             .get_mut(&agent)
             .unwrap()
             .reported_at = Utc::now() - chrono::Duration::minutes(4);
+        assert!(cache.url_cc(site, &policy).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_old_edge_is_visible_even_if_it_received_no_base_limits() {
+        let cache = CacheStatusRegistry::new();
+        let site = Uuid::new_v4();
+        let agent = Uuid::new_v4();
+        let policy = pingwaf_proto::UrlCcPolicy {
+            rules: vec![pingwaf_proto::UrlCcRule {
+                enabled: true,
+                ip_burst: Some(pingwaf_proto::UrlCcBurst {
+                    requests: 10,
+                    window_secs: 5,
+                    cooldown_secs: 10,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut report = status(site, "example.com", 0, 0);
+        cache.record_heartbeat(agent, &[report.clone()]).await;
+        let unsupported = cache.url_cc(site, &policy).await;
+        assert_eq!(unsupported.len(), 1);
+        assert_eq!(unsupported[0]["admission_supported"], false);
+        assert_eq!(unsupported[0]["items"], serde_json::json!([]));
+        report.url_admission_supported = true;
+        cache.record_heartbeat(agent, &[report]).await;
         assert!(cache.url_cc(site, &policy).await.is_empty());
     }
 

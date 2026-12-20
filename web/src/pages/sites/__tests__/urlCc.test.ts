@@ -52,3 +52,32 @@ describe('URL CC', () => {
     expect(ccIncidents([{ ...edge, sample }], [])).toHaveLength(0)
   })
 })
+
+describe('URL CC admission limits', () => {
+  const alone = { ...rule, ip_rpm: 0 }
+  const ip_burst = { requests: 5, window_secs: 2, cooldown_secs: 0 }
+  const waiting_room = { active_ips: 4096, idle_secs: 30, queue_size: 8192 }
+  const error_limit = { threshold: 2, window_secs: 10, cooldown_secs: 60, status_codes: [401, 403], include_basic_auth: true }
+  it('accepts standalone limits without turning on other checks', () => {
+    for (const options of [{ ip_burst }, { error_limit }, { waiting_room, method: 'GET' }]) {
+      expect(validateUrlRule({ ...alone, ...options }, [], -1)).toBeNull()
+    }
+    expect(newUrlRule().ip_burst).toBeUndefined()
+    expect(newUrlRule().waiting_room).toBeUndefined()
+    expect(newUrlRule().error_limit).toBeUndefined()
+  })
+  it('checks integer bounds, error code selection and method restrictions', () => {
+    for (const requests of [0, 0.1, 100_001, NaN, Infinity]) {
+      expect(validateUrlRule({ ...rule, ip_burst: { ...ip_burst, requests } }, [], -1)).toBe('invalidBurst')
+    }
+    for (const status_codes of [[], [401, 401], [400], [401, 500], [401, 399]]) {
+      expect(validateUrlRule({ ...rule, error_limit: { ...error_limit, status_codes } }, [], -1)).toBe('invalidCodes')
+    }
+    expect(validateUrlRule({ ...rule, error_limit: { ...error_limit, cooldown_secs: 0 } }, [], -1)).toBe('invalidErrors')
+    expect(validateUrlRule({ ...rule, waiting_room }, [], -1)).toBe('roomMethod')
+    const sale = { ...rule, method: 'GET', waiting_room }
+    expect(validateUrlRule({ ...sale, waiting_room: { ...waiting_room, idle_secs: 4 } }, [], -1)).toBe('invalidRoom')
+    expect(validateUrlRule({ ...sale, path: '/shop' }, [sale], -1)).toBe('tooManySlots')
+    expect(validateUrlRule(sale, [sale], 0)).toBeNull()
+  })
+})

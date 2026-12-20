@@ -13,6 +13,9 @@ verbatim for reference and attribution, and is not maintained here.
 ### Added
 
 - URL-level CC rules support independent per-edge limits, historical baselines, scoped monitoring, browser challenges and 429 responses. The console links recent hot paths to rules and each rule to its own security events. Migration 132 starts with no rules.
+- URL rules now support opt-in per-IP burst budgets, FIFO waiting rooms for GET navigations, selected upstream 4xx and Basic-auth failure cooldowns, bounded occupancy counters and mixed-version edge capability reporting. APIs receive JSON 429 responses while eligible browser navigations receive the waiting or challenge page.
+- Multipart upload extension predicates (`http.request.body.file_ext`) can be scoped to an upload path and observed before enforcement. The bounded parser handles split and gzip request bodies without retaining filenames or forwarding a blocked upload to the origin.
+- Split the WAF, challenge, rule-cache, normalization and gRPC configuration implementations into responsibility-focused modules. The public plugin and cache paths stay compatible while the main request pipeline is now small enough to audit.
 - Correlate path diversity, query churn, upstream authentication errors, missing paths, slow responses and upstream 429s. Keep the last incident's evidence after recovery. New site signals are observation-only until explicitly enabled.
 - Opt-in adaptive CC, per-edge health baselines and protection levels, independent browser checks, TLS samples and scoped reporting-node exceptions.
 - Per-site JSON and inbound OWASP CRS subscriptions, and administrator-managed GeoLite2 ASN / country updates with verified edge synchronization.
