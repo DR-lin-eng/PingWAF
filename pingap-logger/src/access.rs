@@ -351,6 +351,18 @@ impl Parser {
         // Process each tag in the format string
         for tag in self.tags.iter() {
             match &tag.category {
+                TagCategory::Uri if ctx.state.llm_gateway => {
+                    put_or_empty(&mut buf, req_header.uri.path().as_bytes());
+                },
+                TagCategory::Query
+                | TagCategory::Cookie
+                | TagCategory::Referrer
+                | TagCategory::RequestHeader
+                | TagCategory::ResponseHeader
+                    if ctx.state.llm_gateway =>
+                {
+                    buf.put_slice(EMPTY_FIELD)
+                },
                 TagCategory::Fill => {
                     // Static text, just append it
                     if let Some(data) = &tag.data {
@@ -793,6 +805,29 @@ mod tests {
             let p = Parser::from(value);
             assert_eq!(tag.category, p.tags[0].category);
         }
+    }
+
+    #[tokio::test]
+    async fn gateway_access_log_keeps_paths_without_secrets() {
+        let format: Parser =
+            "{uri} {query} {referer} {~id} {>authorization} {>x-api-key}"
+                .into();
+        let request = b"GET /v1/models?key=test-private HTTP/1.1\r\nHost: example.test\r\nReferer: https://example.test/?key=test-private\r\nCookie: id=test-private\r\nAuthorization: Bearer test-private\r\nX-Api-Key: test-private\r\n\r\n";
+        let mut session =
+            Session::new_h1(Box::new(Builder::new().read(request).build()));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx::default();
+        let normal = format.format(&session, &ctx);
+        assert!(
+            std::str::from_utf8(&normal)
+                .unwrap()
+                .contains("test-private")
+        );
+        ctx.state.llm_gateway = true;
+        let redacted = format.format(&session, &ctx);
+        let text = std::str::from_utf8(&redacted).unwrap();
+        assert!(text.starts_with("/v1/models "));
+        assert!(!text.contains("test-private"));
     }
 
     #[tokio::test]

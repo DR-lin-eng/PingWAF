@@ -180,6 +180,11 @@ impl RuleCache {
                 url_admission_supported: true,
                 http_defense_supported: true,
                 random_path_supported: true,
+                llm_gateway_enabled: Some(
+                    site.waf_config
+                        .as_ref()
+                        .is_some_and(|w| w.llm_gateway_enabled),
+                ),
                 random_path: self.random_path_status(site),
                 url_cc,
                 tls_client_hello: self

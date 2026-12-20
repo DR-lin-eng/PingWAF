@@ -443,6 +443,9 @@ impl Plugin for SubFilter {
         ctx: &mut Ctx,
         upstream_response: &mut ResponseHeader,
     ) -> pingora::Result<ResponsePluginResult> {
+        if ctx.state.llm_gateway {
+            return Ok(ResponsePluginResult::Unchanged);
+        }
         if let Some(status_codes) = &self.status_codes
             && !status_codes.contains(&upstream_response.status.as_u16())
         {

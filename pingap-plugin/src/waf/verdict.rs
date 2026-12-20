@@ -44,7 +44,7 @@ impl WafPlugin {
             return RequestPluginResult::Continue;
         }
         let verdict = WafVerdict {
-            action: if denial.challenge {
+            action: if denial.challenge && request_data.llm_route.is_none() {
                 WafAction::Challenge
             } else {
                 WafAction::Block
@@ -64,7 +64,9 @@ impl WafPlugin {
             &denial.rule_name,
             event_type,
         );
-        let (response, challenged) = if denial.challenge {
+        let (response, challenged) = if request_data.llm_route.is_some() {
+            (gateway::blocked(request_id), false)
+        } else if denial.challenge {
             let outcome = mint_challenge(MintRequest {
                 method: &request_data.method,
                 request_id,
@@ -352,9 +354,10 @@ impl WafPlugin {
             return VerdictOutcome::Continue;
         }
         let rule_name = rule_name_of(&verdict);
-        let blocked_response = (verdict.action == WafAction::Block)
+        let api = request_data.llm_route.is_some();
+        let blocked_response = (verdict.action == WafAction::Block && !api)
             .then(|| block_page(request_id, &verdict.details));
-        if blocked_response.is_some()
+        if verdict.action == WafAction::Block
             && let Some(agent) = agent
         {
             let reason = if rule_name.is_empty() {
@@ -377,6 +380,11 @@ impl WafPlugin {
                 verdict.details.push_str(&detail);
             }
         }
+        // A browser-only challenge cannot be completed by the SDK. Refuse
+        // it without minting a cookie or counting a WAF auto-ban.
+        if api && verdict.action == WafAction::Challenge {
+            verdict.action = WafAction::Block;
+        }
         Self::log_event(
             site_id,
             request_id,
@@ -388,6 +396,8 @@ impl WafPlugin {
         );
         let (response, challenged) = if let Some(response) = blocked_response {
             (response, false)
+        } else if api {
+            (gateway::blocked(request_id), false)
         } else {
             // Challenge verdict — delegate to the challenge subsystem through
             // the same guarded mint the CC gate uses, so the site's

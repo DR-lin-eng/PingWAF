@@ -1,4 +1,17 @@
 {
+  "llmGateway": {
+    "title": "LLM 网关模式",
+    "hint": "匹配的模型接口不审查请求和响应正文，按块转发。IP 封禁、认证、限流和请求大小限制仍生效。",
+    "scope": "查看支持的接口和防护范围",
+    "providers": "支持 OpenAI 兼容接口、Claude、Gemini、DeepSeek、通义千问、Azure OpenAI 和 Ollama 等。仅匹配指定的方法和路径，下面是常见示例。",
+    "policy": "内置规则、CRS、自定义规则和上传检查均不读取正文。路径、查询参数和请求头仍按站点策略检查，其他路径不受影响。",
+    "privacy": "停用共享缓存、正文改写和报错脱敏。源站错误会原样返回，请在上游隐藏敏感信息。访问日志不保存原始请求头、上游响应头、查询串和正文。",
+    "coverage": "近 3 分钟上报的节点中，{{enabled}} / {{reporting}} 已启用",
+    "upgrade": "{{legacy}} 个节点需要升级",
+    "syncing": "等待节点同步",
+    "noReports": "近 3 分钟暂无节点上报",
+    "upgradeServer": "请先升级控制面以使用此模式"
+  },
   "a11y": {
     "breadcrumb": "面包屑导航",
     "openNavigation": "打开导航",

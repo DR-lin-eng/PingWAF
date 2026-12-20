@@ -36,6 +36,21 @@ pub(super) fn write_random_path(
     }
 }
 
+pub(crate) fn llm_gateway_enabled(value: &serde_json::Value) -> bool {
+    value
+        .get("llm_gateway_enabled")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+pub(super) fn write_llm_gateway(stored: &mut serde_json::Value, enabled: bool) {
+    if enabled {
+        stored["llm_gateway_enabled"] = true.into();
+    } else if let Some(object) = stored.as_object_mut() {
+        object.remove("llm_gateway_enabled");
+    }
+}
+
 pub(crate) fn read_auto_ban(value: &serde_json::Value) -> WafAutoBan {
     serde_json::from_value::<WafAutoBan>(value.clone())
         .ok()
@@ -111,6 +126,21 @@ mod tests {
             Some(HttpDefense::default()),
         );
         assert_eq!(downgraded, old);
+    }
+
+    #[test]
+    fn gateway_is_opt_in_and_reversible_across_policy_updates() {
+        let mut stored = serde_json::json!(WafAutoBan::LEGACY);
+        assert!(!llm_gateway_enabled(&stored));
+        stored["llm_gateway_enabled"] = "true".into();
+        assert!(!llm_gateway_enabled(&stored));
+        write_llm_gateway(&mut stored, true);
+        assert_eq!(read_auto_ban(&stored), WafAutoBan::LEGACY);
+        let mut updated =
+            merge_policy(stored, Some(WafAutoBan::RECOMMENDED), None);
+        assert!(llm_gateway_enabled(&updated));
+        write_llm_gateway(&mut updated, false);
+        assert_eq!(updated, serde_json::json!(WafAutoBan::RECOMMENDED));
     }
 
     #[test]

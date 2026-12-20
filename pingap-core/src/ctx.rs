@@ -344,6 +344,8 @@ pub struct UpstreamInfo {
 /// State related to the current request being processed.
 #[derive(Default)]
 pub struct RequestState {
+    /// True only after the WAF has matched this site's API profile.
+    pub llm_gateway: bool,
     /// A unique identifier for the request.
     pub request_id: Option<String>,
     /// The HTTP status code of the response.

@@ -421,8 +421,11 @@ impl Plugin for ChallengePlugin {
                 .clone()
                 .unwrap_or_else(generate_request_id);
             ctx.state.request_id = Some(request_id.clone());
-            let response =
-                block_page(&request_id, "blocked by challenge policy");
+            let response = if ctx.state.llm_gateway {
+                crate::waf::gateway::blocked(&request_id)
+            } else {
+                block_page(&request_id, "blocked by challenge policy")
+            };
             // L3-005: plugin-generated responses never reach the access-log
             // response phase; emit the entry here so the refusal stays
             // visible in analytics.
@@ -433,12 +436,13 @@ impl Plugin for ChallengePlugin {
         }
 
         let req = session.req_header();
-        let document = is_document(
-            req.method.as_str(),
-            req.headers.iter().map(|(name, value)| {
-                (name.as_str(), value.to_str().unwrap_or_default())
-            }),
-        );
+        let document = !ctx.state.llm_gateway
+            && is_document(
+                req.method.as_str(),
+                req.headers.iter().map(|(name, value)| {
+                    (name.as_str(), value.to_str().unwrap_or_default())
+                }),
+            );
         if !document {
             let id =
                 ctx.state.request_id.get_or_insert_with(generate_request_id);

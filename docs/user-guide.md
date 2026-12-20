@@ -1157,6 +1157,20 @@ requests arrive while it is active. Upgrade existing Agents before changing
 the policy. Existing sites keep the previous 600-second ban after one block
 until you change the settings. New sites start with automatic bans disabled.
 
+### LLM gateway mode
+
+In **Sites → Web protection → WAF engine · Detection**, turn on **LLM gateway mode** for a site that serves model APIs. It starts off. The switch leaves the site's upstream, engine settings and policies in place. Switching it off restores the ordinary behavior for new requests.
+
+For the [listed endpoints](api.md#llm-gateway-mode), PingWAF finishes inspection at the request headers and forwards both directions incrementally. It skips all body inspection and capture regardless of MIME type, encoding or size. Enable this mode only where these paths belong to a model gateway.
+
+- Managed signatures, CRS, custom expressions and upload rules receive no body. A body predicate is unknown even under negation. A separate branch of an OR can still match a header, path or query.
+- Authentication, IP bans, HTTP filters, TLS and behavioral checks and rate limits still apply. Unresolved access and engine challenges return JSON 403. CC challenges return JSON 429 with `Retry-After`.
+- The existing wire size cap still applies. Oversized declared lengths are refused before forwarding. If a streaming upload exceeds the limit, earlier chunks may already have reached the upstream.
+- Matched routes skip shared caching, response substitution, error masking and edge compression. Origin error bodies pass through unchanged. Suppress sensitive diagnostics at the origin. PingWAF requests identity coding where permitted and sets `X-Accel-Buffering: no`. Other proxies and the provider can still buffer independently.
+- Access logs omit raw request and upstream response headers, the query, referrer and both bodies. Client IP, user agent, request ID, status and byte counts remain available. The OpenTelemetry HTTP URL attribute contains the path only. Review upstream and external logging separately.
+
+Upgrade the control plane and all serving nodes first. The panel counts nodes reporting within three minutes. Older nodes ignore the switch and a restarting node may briefly serve its previous cache. Check the expected nodes and their applied values before sending sensitive traffic. Switch off and wait for synchronization before a downgrade.
+
 ### HTTP protection
 
 Open **Sites → Web protection → HTTP protection**. Check the trusted proxy
@@ -1222,7 +1236,7 @@ See the [API fields](api.md#http_defense) and the separate
 - Filter by status code, path, client IP
 - The response status is what the client received. Upstream status is shown
   when the log records an origin address and status.
-- Request headers and a body preview (up to 8 KiB by default — `--max-body-log-size`, `0` disables body capture) are stored in PostgreSQL, so requests can be inspected from the dashboard without Elasticsearch. HTTP protection excludes inspected response bodies and removes configured filter headers from flagged access records. Other headers are kept **verbatim**, including `Authorization`, `Cookie` and `Set-Cookie`, so treat the log store as a credential store: restrict database/Elasticsearch access, encrypt their backups, and keep the retention window as short as investigations allow — see [Log Retention](#log-retention).
+- Outside [LLM gateway mode](#llm-gateway-mode), request headers and a body preview (up to 8 KiB by default — `--max-body-log-size`, `0` disables body capture) are stored in PostgreSQL, so requests can be inspected from the dashboard without Elasticsearch. HTTP protection excludes inspected response bodies and removes configured filter headers from flagged access records. Other headers are kept **verbatim**, including `Authorization`, `Cookie` and `Set-Cookie`, so treat the log store as a credential store: restrict database/Elasticsearch access, encrypt their backups, and keep the retention window as short as investigations allow — see [Log Retention](#log-retention).
 - Static-asset requests (path ending in a configured suffix) that triggered no security rule are not recorded when the deployment-wide filter is on — see [Log Retention](#log-retention). Requests that did trigger a rule always appear here
 
 Traffic and threat charts count recorded `block` events. An origin's 403 or

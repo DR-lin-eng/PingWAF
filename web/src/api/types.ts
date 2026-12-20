@@ -776,6 +776,8 @@ export interface WafSettings {
   auto_ban: WafAutoBan
   http_defense?: HttpDefense
   http_defense_nodes?: DefenseNodes
+  llm_gateway_enabled?: boolean
+  llm_gateway_nodes?: DefenseNodes & { enabled: number }
   random_path_cc?: RandomPathConfig
   random_path_revision?: number
   monitor_categories: WafCategory[] | string[]
@@ -798,6 +800,8 @@ export interface UpdateWafSettingsRequest {
   auto_ban?: WafAutoBan
   http_defense?: HttpDefense
   http_defense_if_updated_at?: string
+  llm_gateway_enabled?: boolean
+  llm_gateway_if_updated_at?: string
   random_path_cc?: RandomPathConfig
   random_path_if_updated_at?: string
   monitor_categories?: string[]

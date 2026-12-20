@@ -26,7 +26,8 @@ use pingwaf_profiler::{record_method, track_memory, Method, Module};
 use crate::normalize::ValueSource;
 use crate::normalize::{normalize_request_with_host, NormalizedRequest};
 use crate::rules::expression::{
-    evaluate, evaluate_with_uploads, EvalContext, Expression,
+    evaluate, evaluate_with_uploads, evaluate_without_body, EvalContext,
+    Expression,
 };
 use crate::rules::managed::{default_managed_rules, managed_rule_category};
 use crate::rules::signatures::{
@@ -557,12 +558,13 @@ impl WafEngine {
         }
 
         let normalize_started = Instant::now();
+        let inspection_body = request.inspection_body();
         let normalized = normalize_request_with_host(
             &request.method,
             &request.path,
             &request.query,
             &request.headers,
-            request.body.as_deref().filter(|_| !metadata_only),
+            inspection_body.filter(|_| !metadata_only),
             self.max_decode_layers,
             self.level.is_strict(),
             (!request.host.is_empty()).then_some(request.host.as_str()),
@@ -639,6 +641,15 @@ impl WafEngine {
             ..ctx
         };
 
+        // Body predicates are unknown in gateway mode, including negated
+        // predicates in allow rules and per-rule exceptions.
+        let headers_only = request.llm_route.is_some();
+        let matches = if headers_only {
+            evaluate_without_body
+        } else {
+            evaluate
+        };
+
         // ----- Allow pre-pass -----
         // Allow rules are allowlist entries: they must win over both the
         // Stage-1 fast path and every other rule, otherwise an operator
@@ -652,7 +663,7 @@ impl WafEngine {
             {
                 continue;
             }
-            if !evaluate(&rule.expression, &ctx) {
+            if !matches(&rule.expression, &ctx) {
                 continue;
             }
             let mut matched = self.matched_from(&recs, &[]);
@@ -713,7 +724,7 @@ impl WafEngine {
         let mut rule_recs: Vec<RuleRec> = Vec::new();
         let uploads = std::cell::OnceCell::new();
         if metadata_only {
-            if let Some(body) = request.body.as_deref().and_then(|b| {
+            if let Some(body) = inspection_body.and_then(|b| {
                 crate::normalize::body::decode_body(&request.headers, b)
             }) {
                 if let Some(note) = body.inspection.detail() {
@@ -747,11 +758,16 @@ impl WafEngine {
             // Managed rules see the blocking-only score snapshot; custom
             // rules see the full aggregate.
             let rule_ctx = if is_managed { &block_ctx } else { &ctx };
-            if !evaluate_with_uploads(&rule.expression, rule_ctx, &uploads)
+            let matched = if headers_only {
+                evaluate_without_body(&rule.expression, rule_ctx)
+            } else {
+                evaluate_with_uploads(&rule.expression, rule_ctx, &uploads)
+            };
+            if !matched
                 || (rule.action == RuleAction::Block
                     && self.rule_exceptions.get(rule.id.as_ref()).is_some_and(
                         |scopes| {
-                            scopes.iter().any(|scope| evaluate(scope, rule_ctx))
+                            scopes.iter().any(|scope| matches(scope, rule_ctx))
                         },
                     ))
             {
@@ -832,7 +848,7 @@ impl WafEngine {
                 }) {
                     normalized.body_text.as_deref().map(str::as_bytes)
                 } else {
-                    request.body.as_deref()
+                    inspection_body
                 };
             rules.apply(
                 request,
@@ -911,7 +927,7 @@ impl WafEngine {
             &request.path,
             &request.query,
             &request.headers,
-            request.body.as_deref(),
+            request.inspection_body(),
             self.max_decode_layers,
             self.level.is_strict(),
             (!request.host.is_empty()).then_some(request.host.as_str()),

@@ -21,6 +21,7 @@ mod enforcement;
 mod engine;
 mod exceptions;
 mod failover;
+mod gateway;
 mod headers;
 mod http_defense;
 mod identity;
@@ -113,6 +114,7 @@ fn cache_waf_config(
         auto_ban: None,
         http_defense: None,
         random_path_cc: None,
+        llm_gateway_enabled: false,
         bot_detection: true,
         custom_rules: Vec::new(),
         managed_overrides: Vec::new(),
@@ -181,6 +183,7 @@ fn test_mint_fallback(base: u32) -> ChallengeLimits {
 
 fn probe(query: &str) -> RequestData {
     RequestData {
+        llm_route: None,
         method: "GET".into(),
         path: "/page".into(),
         query: query.into(),

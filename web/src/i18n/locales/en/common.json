@@ -1,4 +1,17 @@
 {
+  "llmGateway": {
+    "title": "LLM gateway mode",
+    "hint": "Stream matched requests and responses without inspecting their bodies. IP bans, authentication, rate limits and request size caps still apply.",
+    "scope": "View supported APIs and protections",
+    "providers": "Supports OpenAI-compatible APIs, Claude, Gemini, DeepSeek, Qwen, Azure OpenAI and Ollama. Only specific method and path pairs qualify. Examples include the following routes.",
+    "policy": "Built-in rules, CRS, custom rules and upload checks do not read bodies. Path, query and header checks still apply. Other paths keep their original policies.",
+    "privacy": "Shared caching, body rewriting and error masking are disabled. Remove sensitive errors at the origin. Access logs omit raw request and upstream response headers, query strings and both bodies.",
+    "coverage": "Enabled on {{enabled}} of {{reporting}} nodes reporting in the last 3 minutes",
+    "upgrade": "{{legacy}} need an upgrade",
+    "syncing": "Waiting for nodes to sync",
+    "noReports": "No reports in the last 3 minutes",
+    "upgradeServer": "Upgrade the control plane to use this mode"
+  },
   "a11y": {
     "breadcrumb": "Breadcrumb",
     "openNavigation": "Open navigation",

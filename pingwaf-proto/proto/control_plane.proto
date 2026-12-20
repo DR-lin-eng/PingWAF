@@ -302,6 +302,8 @@ message SiteStatus {
   bool http_defense_supported = 18;
   bool random_path_supported = 19;
   RandomPathStatus random_path = 20;
+  // Absent on older agents. False means supported but switched off.
+  optional bool llm_gateway_enabled = 21;
 }
 
 // Last completed sampling window at this edge. Counters contain no addresses.
@@ -1017,6 +1019,8 @@ message WafConfig {
   // Independently governed by the site's CC switch. Kept outside the
   // existing JSON-serialized HttpDefense so older readers keep their rules.
   RandomPathPolicy random_path_cc = 50;
+  // Apply the API profile only to known LLM method/path pairs.
+  bool llm_gateway_enabled = 51;
 }
 
 // Each module is independent. Missing means off. The WAF and observation

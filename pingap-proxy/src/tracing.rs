@@ -19,14 +19,32 @@ use pingap_otel::{
     KeyValue, global,
     trace::{Span, SpanKind, Tracer},
 };
-use pingora::http::ResponseHeader;
+use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
+
+// Spans start before location selection and before the WAF request hook.
+// A model API can carry a provider key in the URI itself.
+fn trace_url(
+    header: &RequestHeader,
+    host: &str,
+    site_api_route: Option<fn(&str, &str, &str) -> bool>,
+) -> String {
+    let path = header.uri.path();
+    if site_api_route
+        .is_some_and(|matches| matches(host, header.method.as_str(), path))
+    {
+        path.to_string()
+    } else {
+        header.uri.to_string()
+    }
+}
 
 #[inline]
 pub(crate) fn initialize_telemetry(
     name: &str,
     session: &Session,
     ctx: &mut Ctx,
+    site_api_route: Option<fn(&str, &str, &str) -> bool>,
 ) {
     let header = session.req_header();
     let host = pingap_core::get_host(header).unwrap_or_default();
@@ -42,7 +60,7 @@ pub(crate) fn initialize_telemetry(
             .start_with_context(&tracer, &cx);
         span.set_attributes(vec![
             KeyValue::new("http.method", header.method.to_string()),
-            KeyValue::new("http.url", header.uri.to_string()),
+            KeyValue::new("http.url", trace_url(header, &host, site_api_route)),
             KeyValue::new("http.host", host.to_string()),
         ]);
 
@@ -158,5 +176,32 @@ pub(crate) fn set_otel_request_attrs(session: &Session, ctx: &mut Ctx) {
 
         tracer.http_request_span.set_attributes(attrs);
         tracer.http_request_span.end()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_spans_never_collect_query_credentials() {
+        let header =
+            RequestHeader::build("GET", b"/v1/models?key=private", None)
+                .unwrap();
+        let classify = |host: &str, method: &str, path: &str| {
+            host == "model.test" && method == "GET" && path == "/v1/models"
+        };
+        assert_eq!(
+            trace_url(&header, "model.test", Some(classify)),
+            "/v1/models"
+        );
+        assert_eq!(
+            trace_url(&header, "web.test", Some(classify)),
+            "/v1/models?key=private"
+        );
+        assert_eq!(
+            trace_url(&header, "model.test", None),
+            "/v1/models?key=private"
+        );
     }
 }

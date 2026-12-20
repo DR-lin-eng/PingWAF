@@ -871,7 +871,7 @@ impl Plugin for Cache {
         ctx: &mut Ctx,
     ) -> pingora::Result<RequestPluginResult> {
         // Only process if we're in the correct plugin step
-        if step != self.plugin_step {
+        if step != self.plugin_step || ctx.state.llm_gateway {
             return Ok(RequestPluginResult::Skipped);
         }
         // Method attribution (see pingwaf-profiler): the timer books the

@@ -136,6 +136,39 @@ pub fn evaluate(expr: &Expression, ctx: &EvalContext) -> bool {
     evaluate_with_uploads(expr, ctx, &OnceCell::new())
 }
 
+/// A deliberately uninspected body is unknown, not an empty string.
+/// A negative body test cannot grant an allow or a denial. An independent
+/// true branch of an OR still applies, regardless of operand order.
+pub fn evaluate_without_body(expr: &Expression, ctx: &EvalContext) -> bool {
+    fn headers(expr: &Expression, ctx: &EvalContext) -> Option<bool> {
+        match expr {
+            Expression::Field { field, .. }
+                if matches!(
+                    field.kind,
+                    FieldKind::RequestBody | FieldKind::UploadExtension
+                ) =>
+            {
+                None
+            },
+            Expression::Field { .. } => {
+                evaluate_resolved(expr, ctx, &OnceCell::new())
+            },
+            Expression::Not(inner) => headers(inner, ctx).map(|v| !v),
+            Expression::And(a, b) => match headers(a, ctx) {
+                Some(false) => Some(false),
+                Some(true) => headers(b, ctx),
+                None => headers(b, ctx).filter(|v| !*v),
+            },
+            Expression::Or(a, b) => match headers(a, ctx) {
+                Some(true) => Some(true),
+                Some(false) => headers(b, ctx),
+                None => headers(b, ctx).filter(|v| *v),
+            },
+        }
+    }
+    headers(expr, ctx) == Some(true)
+}
+
 /// Parse file metadata only if a positive file predicate is reached. Share
 /// the result across all rules and both scoring contexts for this request.
 pub(crate) fn evaluate_with_uploads(

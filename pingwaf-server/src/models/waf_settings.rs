@@ -40,8 +40,8 @@ pub struct Model {
     pub body_stage_timeout_secs: i32,
     /// Per-site enforcement policy. Keep the original four auto-ban
     /// properties at the top level for older control planes. The optional
-    /// HTTP controls and CC policy live in sibling extensions "http_defense"
-    /// and "random_path_cc".
+    /// extensions "http_defense", "random_path_cc" and "llm_gateway_enabled"
+    /// are independent of one another and of the ban settings.
     pub auto_ban: Json,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,

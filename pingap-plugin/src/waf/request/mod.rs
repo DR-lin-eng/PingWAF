@@ -128,7 +128,20 @@ impl<'a> Request<'a> {
             None
         };
 
-        let body_limit = log_body_limit();
+        // Freeze the profile before checking bans. A denial must redact
+        // credentials just like a successful exchange. The flag grants no
+        // clearance, identity or path exception.
+        let llm_route = context
+            .as_ref()
+            .filter(|site| site.llm_gateway_enabled)
+            .and_then(|_| pingwaf_waf::llm::Route::classify(&method, &path));
+        ctx.state.llm_gateway = llm_route.is_some();
+        let body_limit = if ctx.state.llm_gateway {
+            referer.clear();
+            0
+        } else {
+            log_body_limit()
+        };
         // Track the request for access logging until the response phase —
         // including WAF-disabled sites, so traffic data stays complete.
         // The path exception is resolved here so the challenge plugin can
@@ -199,6 +212,7 @@ impl<'a> Request<'a> {
         }
 
         let request_data = RequestData {
+            llm_route,
             method,
             path,
             query,
@@ -278,7 +292,7 @@ impl<'a> Request<'a> {
     }
 
     fn original_url(&self) -> Cow<'_, str> {
-        if self.data.query.is_empty() {
+        if self.data.llm_route.is_some() || self.data.query.is_empty() {
             Cow::Borrowed(&self.data.path)
         } else {
             Cow::Owned(format!("{}?{}", self.data.path, self.data.query))
@@ -291,6 +305,11 @@ impl<'a> Request<'a> {
         session: &Session,
         ctx: &Ctx,
     ) -> RequestPluginResult {
+        let response = if self.data.llm_route.is_some() {
+            gateway::api_error(response, &self.request_id)
+        } else {
+            response
+        };
         backfill_pending_facts(&self.request_id, &self.data);
         emit_generated_access(self.agent.as_ref(), &self.request_id, &response);
         RequestPluginResult::Respond(with_server_timing(

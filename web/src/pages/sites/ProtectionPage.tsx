@@ -37,6 +37,7 @@ import { ManagedRulesPanel } from './ManagedRulesPanel'
 import { CustomRulesPanel } from './CustomRulesPanel'
 import { MitigationPanel } from './MitigationPanel'
 import { PathExceptionsPanel } from './PathExceptionsPanel'
+import { LlmGatewayCard } from './LlmGatewayCard'
 import { WafAutoBanCard } from './WafAutoBanCard'
 import { HttpDefensePanel } from './http-defense/HttpDefensePanel'
 import {
@@ -113,7 +114,7 @@ export function ProtectionPage() {
     queryKey: wafSettingsKeys.settings(siteId),
     queryFn: () => wafSettingsApi.get(siteId),
     enabled: Boolean(siteId),
-    refetchInterval: tab === 'http' ? 30_000 : false,
+    refetchInterval: tab === 'engine' || tab === 'http' ? 30_000 : false,
   })
   const settings = settingsQuery.data
   const updateSettings = useWafSettingsMutation(siteId)
@@ -283,6 +284,14 @@ export function ProtectionPage() {
                   }}
                 />
               </div>
+            )}
+            {settings && (
+              <LlmGatewayCard
+                settings={settings}
+                canWrite={canWrite}
+                pending={updateSettings.isPending}
+                onSave={(patch) => updateSettings.mutate(patch)}
+              />
             )}
           </section>
 

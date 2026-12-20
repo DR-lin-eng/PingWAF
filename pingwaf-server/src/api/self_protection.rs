@@ -938,6 +938,7 @@ pub async fn waf_guard(
     };
 
     let request_data = RequestData {
+        llm_route: None,
         method: parts.method.as_str().to_string(),
         path: parts.uri.path().to_string(),
         query: parts.uri.query().unwrap_or_default().to_string(),

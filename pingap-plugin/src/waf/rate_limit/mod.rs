@@ -144,23 +144,22 @@ impl RateLimitPolicy {
             .iter()
             .any(|r| r.expression.is_some() || r.exception.is_some())
             .then(ExpressionState::new);
+        let matches = if request_data.llm_route.is_some() {
+            pingwaf_waf::rules::expression::evaluate_without_body
+        } else {
+            evaluate_expression
+        };
         for rule in &self.rules {
             if let (Some(state), Some(expr)) =
                 (expression_state.as_ref(), rule.exception.as_ref())
-                && evaluate_expression(
-                    expr,
-                    &state.eval(request_data, host, client_addr),
-                )
+                && matches(expr, &state.eval(request_data, host, client_addr))
             {
                 // The operator explicitly excluded this request.
                 continue;
             }
             if let (Some(state), Some(expr)) =
                 (expression_state.as_ref(), rule.expression.as_ref())
-                && !evaluate_expression(
-                    expr,
-                    &state.eval(request_data, host, client_addr),
-                )
+                && !matches(expr, &state.eval(request_data, host, client_addr))
             {
                 continue;
             }

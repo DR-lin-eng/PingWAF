@@ -192,6 +192,11 @@ impl BotPolicy {
             denial.rule_id = "bot_behavior".into();
             return self.decide(denial);
         }
+        // An SDK need not look like a browser. Still enforce DNS spoofing,
+        // configured TLS blocks and abusive behavior above.
+        if signals.llm_gateway {
+            return BotDecision::Pass;
+        }
         if !self.methods.ua_analysis.unwrap_or(true) || browser {
             // Missing JS proof is a reason to ask for proof, never a
             // positive bot verdict. Do not turn API requests into HTML.

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-PingWAF is a distributed, centrally-controlled Web Application Firewall built on `pingap`, a Cloudflare-Pingora-based reverse proxy. The `pingap` proxy engine plus all reusable logic lives in the `pingap-*` workspace crates; the WAF layer adds seven `pingwaf-*` crates (`proto`, `server`, `agent`, `waf`, `challenge`, `profiler`, `system`). The binary lives in `src/`; the top-level `src/pingwaf.rs` translates the DB-backed control-plane model into a `pingap` config. `src/main.rs` is the pingap-compatible entry point (bins `pingap`/`pingwaf`), `src/edge_main.rs` is the agent-only `pingwaf-agent` entry point (bin gated on the `edge` feature), and both share `src/version.rs` for the `--version` banner. MSRV is `1.96.0` (Rust edition 2024). Pingora is `0.9.1` from crates.io; only the `lb`/`cache` features are enabled there, and the TLS backend feature (pingora's `openssl` or `rustls`) is added by pingap's own top-level `openssl` / `tls-rustls` features. The three `pingora*` entries in `[workspace.dependencies]` must always name the same version, or cargo resolves two copies of `pingora-core`.
+PingWAF is a distributed, centrally-controlled Web Application Firewall built on `pingap`, a Cloudflare-Pingora-based reverse proxy. The `pingap` proxy engine plus all reusable logic lives in the `pingap-*` workspace crates; the WAF layer adds seven `pingwaf-*` crates (`proto`, `server`, `agent`, `waf`, `challenge`, `profiler`, `system`). The binary lives in `src/`; `src/pingwaf.rs` selects the run mode and `src/pingwaf/config/` translates the control-plane model into a `pingap` config. `src/main.rs` is the pingap-compatible entry point (bins `pingap`/`pingwaf`), `src/edge_main.rs` is the agent-only `pingwaf-agent` entry point (bin gated on the `edge` feature), and both share `src/version.rs` for the `--version` banner. MSRV is `1.96.0` (Rust edition 2024). Pingora is `0.9.1` from crates.io; only the `lb`/`cache` features are enabled there, and the TLS backend feature (pingora's `openssl` or `rustls`) is added by pingap's own top-level `openssl` / `tls-rustls` features. The three `pingora*` entries in `[workspace.dependencies]` must always name the same version, or cargo resolves two copies of `pingora-core`.
 
 The workspace is a **hard fork** of upstream `pingap`: inherited crates are maintained here, synced from upstream manually per fix. Ownership, sync procedure and test ownership are documented in [UPSTREAM.md](./UPSTREAM.md).
 
@@ -89,7 +89,7 @@ util -> core -> {discovery, config, logger, location, cache, certificate, upstre
 
 - `pingap-core` — `HttpResponse`, `Ctx`, plugin traits, clock helpers (`now_sec`/`now_ms`), `BackgroundTaskService`. Every other crate depends on it.
 - `pingap-config` — `PingapConfig` model plus storage backends (`file_storage.rs`, `etcd_storage.rs`) chosen at runtime by URL prefix (`file://`, `etcd://`). Supports TOML, HCL (`hcl.rs`), and KDL (`kdl.rs`) input formats.
-- `pingap-proxy` — implements pingora's `ProxyHttp`. The request lifecycle in `pingap-proxy/src/server.rs` calls (in order) `early_request_filter` -> `request_filter` -> `proxy_upstream_filter` -> `upstream_request_filter` -> `upstream_response_filter` -> `logging`. Each step matches the `PluginStep` enum in `pingap-core/src/plugin.rs` (`EarlyRequest`, `Request`, `ProxyUpstream`, `UpstreamResponse`, `Response`); a plugin runs at most one step per request.
+- `pingap-proxy` — implements pingora's `ProxyHttp`. The request lifecycle in `pingap-proxy/src/server/hooks.rs` calls (in order) `early_request_filter` -> `request_filter` -> `proxy_upstream_filter` -> `upstream_request_filter` -> `upstream_response_filter` -> `logging`. Each step matches the `PluginStep` enum in `pingap-core/src/plugin.rs` (`EarlyRequest`, `Request`, `ProxyUpstream`, `UpstreamResponse`, `Response`); a plugin runs at most one step per request.
 - `pingap-plugin` — built-in plugins. Add new ones by implementing the `Plugin` trait from `pingap-core` and registering them via the plugin factory.
 - `pingap-upstream` — pingora `Backends` + load-balancing wiring; gets its backend set from `pingap-discovery` (static / DNS / Docker labels / transparent) and `pingap-health` for active checks.
 - `src/main.rs` — argument parsing, config bootstrap, daemonization, server assembly. The `src/process/` and `src/plugin/` modules handle hot reload + the admin plugin.
@@ -117,7 +117,7 @@ This is why `now_sec()`/`now_ms()` read the system clock directly (`SystemTime::
 
 ### Plugin step contract
 
-`PluginStep` is matched to the pingora callback by `pingap-proxy/src/server.rs`. Plugins return `RequestPluginResult` (`Skipped` / `Continue` / `Respond(HttpResponse)`) or `ResponsePluginResult`. Respect the configured `step` value — running a request plugin at `Response` is silently a no-op.
+`PluginStep` is matched to the pingora callback by `pingap-proxy/src/server/hooks.rs`. Plugins return `RequestPluginResult` (`Skipped` / `Continue` / `Respond(HttpResponse)`) or `ResponsePluginResult`. Respect the configured `step` value — running a request plugin at `Response` is silently a no-op.
 
 A location resolves its plugin names once and caches the `Arc<[NamedPlugin]>` (`Location::plugins_for`), keyed on `PluginProvider::version()`; a request only bumps the reference count. Any `PluginProvider` whose plugins can change must return a new version after every replacement (the binary's provider bumps it in `store`), or locations keep serving the old instances.
 
@@ -161,7 +161,7 @@ How to find, diagnose and close defects (applies to bug fixes and to defect-hunt
 
 - **Evidence before conclusion.** Every defect claim carries a trigger condition plus evidence — `file:line`, log excerpt, failing test, or a repro command. Mark each finding as *confirmed* (evidence in hand) or *hypothesis* (unverified). Never close a diagnosis with "should be" / "probably".
 - **Root cause, not symptom.** Follow the call chain upward (API handler → service → model/migration → data-plane or frontend render) and pin down where the bad state is *written*, not where it is *observed*. A fix explanation must answer both "why does this happen" and "why was it not caught until now".
-- **Map the impact before editing.** List affected callers, data structures, config distribution (settings row → `RuleBundle` → agent cache → `src/pingwaf.rs` translation), backup/restore + config-version snapshots, and permission boundaries (`require_admin`, agent auth). Fix the one file and forget the map, and the fix is incomplete.
+- **Map the impact before editing.** List affected callers, data structures, config distribution (settings row → `RuleBundle` → agent cache → `src/pingwaf/config/` translation), backup/restore + config-version snapshots, and permission boundaries (`require_admin`, agent auth). Fix the one file and forget the map, and the fix is incomplete.
 - **Similar-issue sweep is mandatory.** After fixing one instance, search for the same pattern elsewhere — same API semantics, same field/NULL-tri-state assumption, same UI control pattern, same SQL constraint, same proto field — and record the sweep command and its conclusion in the delivery. "No other hits" is only a valid conclusion if the search scope is stated.
 - **Regression, not vibes.** A fix ships with a test that fails without the fix (unit, contract, or a verified browser check for admin UI), and the delivery states how that test covers the original defect. "Fixed" without a way it could fail again is not a fixed status.
 - **Recording.** User-visible impact goes into `CHANGELOG.md` under Unreleased; internal-only defects go into the commit message (or the delivery report if not committing). Security fixes additionally follow the bypass/regression requirements in `.codebuddy/rules/pingwaf-security/RULE.mdc`.
@@ -220,7 +220,7 @@ update so the new value reaches the agents in the next rule bundle. Adding one
 meant touching, in order: a migration (`pingwaf-server/src/migration/`), the
 model, the API module and its entry in `api/mod.rs`, the `RuleBundle` field in
 `pingwaf-proto/proto/control_plane.proto`, the agent's cache struct, and the
-control-plane-to-`pingap-config` translation in `src/pingwaf.rs`. The value
+control-plane-to-`pingap-config` translation in `src/pingwaf/config/`. The value
 also has to be folded into the global config snapshot in
 `pingwaf-server/src/config_history.rs`, or the config-version page cannot see
 it change.

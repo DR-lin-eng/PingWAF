@@ -284,6 +284,44 @@ mod tests {
     }
 
     #[test]
+    fn gateway_omits_the_entire_body_for_crs_and_keeps_uri_checks() {
+        // A deterministic local SecLang fixture with harmless markers.
+        let mut parser = Parser::new();
+        parser.parse(r#"
+SecRuleEngine On
+SecRequestBodyAccess On
+SecRule REQUEST_BODY "@contains fixture-marker" "id:941001,phase:2,deny,status:403,msg:'body marker'"
+SecRule REQUEST_URI "@contains uri-marker" "id:941002,phase:2,deny,status:403,msg:'uri marker'"
+"#).unwrap();
+        let crs = Crs {
+            engine: ModSecurity::new(
+                CompiledRuleset::compile(parser.into_directives()).unwrap(),
+            ),
+            version: "fixture".into(),
+        };
+        let engine = crate::WafEngine::default();
+        let mut r = RequestData::new("POST", "/v1/responses");
+        r.host = "example.test".into();
+        r.headers = vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("User-Agent".into(), "fixture".into()),
+        ];
+        r.body = Some(r#"{"input":"fixture-marker"}"#.into());
+        let inspect =
+            |r: &RequestData| engine.inspect_with_crs(r, Some((&crs, true)));
+        assert_eq!(inspect(&r).action, WafAction::Block);
+        r.llm_route = crate::llm::Route::classify(&r.method, &r.path);
+        assert_eq!(inspect(&r).action, WafAction::Pass);
+        r.query = "q=uri-marker".into();
+        assert_eq!(inspect(&r).action, WafAction::Block);
+        r.query.clear();
+        r.body = Some(r#"{"input":"hello","model":"fixture-marker"}"#.into());
+        assert_eq!(inspect(&r).action, WafAction::Pass);
+        r.llm_route = None;
+        assert_eq!(inspect(&r).action, WafAction::Block);
+    }
+
+    #[test]
     fn optional_release_archive_smoke_test() {
         let Some(file) = std::env::var_os("PINGWAF_TEST_CRS_ARCHIVE") else {
             return;

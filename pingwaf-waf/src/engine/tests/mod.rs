@@ -24,6 +24,7 @@ fn engine() -> WafEngine {
 
 fn req(method: &str, path: &str, query: &str) -> RequestData {
     RequestData {
+        llm_route: None,
         method: method.into(),
         path: path.into(),
         query: query.into(),

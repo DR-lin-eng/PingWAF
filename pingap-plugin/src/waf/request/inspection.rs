@@ -8,12 +8,17 @@ impl Request<'_> {
         session: &Session,
         ctx: &Ctx,
     ) -> pingora::Result<RequestPluginResult> {
-        let should_inspect = self.plugin.inspect_body
-            || self.context.as_ref().is_some_and(|site| {
-                site.inspect_body || site.inspect_upload(&self.data)
-            });
-        let wants_body =
-            (self.agent.is_some() && self.body_limit > 0) || should_inspect;
+        // Never register a gateway request in the eager or lazy staging
+        // tables, even with global deep inspection, CRS or upload rules.
+        // The header pass is final and the proxy enforces the wire limit.
+        let headers_only = self.data.llm_route.is_some();
+        let should_inspect = !headers_only
+            && (self.plugin.inspect_body
+                || self.context.as_ref().is_some_and(|site| {
+                    site.inspect_body || site.inspect_upload(&self.data)
+                }));
+        let wants_body = should_inspect
+            || (!headers_only && self.agent.is_some() && self.body_limit > 0);
         let skip_waf = self.skips("waf");
         let skip_challenge = self.skips("challenge");
         let Self {

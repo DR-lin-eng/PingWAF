@@ -259,6 +259,9 @@ impl Plugin for Compression {
         session: &mut Session,
         ctx: &mut Ctx,
     ) -> pingora::Result<RequestPluginResult> {
+        if ctx.state.llm_gateway {
+            return Ok(RequestPluginResult::Skipped);
+        }
         if step == PluginStep::EarlyRequest {
             if self.mode == UPSTREAM_RESPONSE_COMPRESS_MODE {
                 let (zstd_level, br_level, gzip_level) =
@@ -330,9 +333,13 @@ impl Plugin for Compression {
     async fn handle_response(
         &self,
         session: &mut Session,
-        _ctx: &mut Ctx,
+        ctx: &mut Ctx,
         response: &mut ResponseHeader,
     ) -> pingora::Result<ResponsePluginResult> {
+        if ctx.state.llm_gateway {
+            disable_compression(session);
+            return Ok(ResponsePluginResult::Unchanged);
+        }
         if !self.support_compression
             || self.mode == UPSTREAM_RESPONSE_COMPRESS_MODE
             || response.status.is_informational()
@@ -401,7 +408,8 @@ impl Plugin for Compression {
         ctx: &mut Ctx,
         upstream_response: &mut ResponseHeader,
     ) -> pingora::Result<ResponsePluginResult> {
-        if !self.support_compression
+        if ctx.state.llm_gateway
+            || !self.support_compression
             || self.mode != UPSTREAM_RESPONSE_COMPRESS_MODE
         {
             return Ok(ResponsePluginResult::Unchanged);

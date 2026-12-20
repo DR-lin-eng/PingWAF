@@ -48,6 +48,7 @@ def permissions(client):
     viewer.update("/challenge", {"url_cc_rules": []}, expected=(403, 404))
     viewer.api(client.site + "/waf/settings", expected=(403, 404))
     viewer.update("/waf/settings", {"http_defense": {}}, expected=(403, 404))
+    viewer.update("/waf/settings", {"llm_gateway_enabled": True}, expected=(403, 404))
     print("OK other user has no access to site counters or policies")
 
 
@@ -212,11 +213,12 @@ if __name__ == "__main__":
                 legacy(client, 65)
                 old = client.api(client.site + SETTINGS)
                 assert old["auto_ban"] == auto
-                # The previous HTTP-defense workspace understands http_defense
-                # but not random_path_cc. A main-branch binary knows neither.
+                # An earlier binary may know neither extension or only HTTP
+                # defense. Compare the policies it understands.
                 if "http_defense" in old:
                     assert old["http_defense"] == saved
-                assert "random_path_cc" not in old
+                if "random_path_cc" in old:
+                    assert old["random_path_cc"] == random_saved
                 client.update(SETTINGS, dict(paranoia_level=old["paranoia_level"]))
             with server("candidate") as client:
                 legacy(client, 67)

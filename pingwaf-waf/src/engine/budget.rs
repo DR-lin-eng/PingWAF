@@ -53,7 +53,7 @@ pub(super) fn estimated_scan_bytes(request: &RequestData) -> usize {
                 )
             })
     });
-    let body_bytes = request.body.as_ref().map_or(0, |body| {
+    let body_bytes = request.inspection_body().map_or(0, |body| {
         if body.is_empty() {
             return 0;
         }

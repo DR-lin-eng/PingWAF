@@ -225,6 +225,7 @@ fn rate_limit_keys_parameterized_characteristics() {
         action: RateAction::Block,
     };
     let request = |headers: Vec<(&str, &str)>, query: &str| RequestData {
+        llm_route: None,
         method: "GET".to_string(),
         path: "/".to_string(),
         query: query.to_string(),

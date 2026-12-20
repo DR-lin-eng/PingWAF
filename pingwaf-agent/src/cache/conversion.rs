@@ -253,6 +253,7 @@ impl RuleCache {
                 w.body_stage_timeout_secs
             },
             auto_ban: w.auto_ban,
+            llm_gateway_enabled: w.llm_gateway_enabled,
             random_path_cc: w
                 .random_path_cc
                 .as_ref()

@@ -92,6 +92,7 @@ async fn test_access_log_facts_backfill_helpers() {
     let expected_headers =
         cap_headers(headers.iter().map(|(n, v)| (n.clone(), v.as_str())));
     let request = RequestData {
+        llm_route: None,
         method: "GET".to_string(),
         path: "/waf-facts".to_string(),
         query: "probe=1".to_string(),

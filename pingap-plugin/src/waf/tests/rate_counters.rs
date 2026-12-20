@@ -372,6 +372,7 @@ fn rate_policy_counts_per_key_and_expires() {
     };
     let counters = RateCounters::default();
     let request = |ip: &str, path: &str| RequestData {
+        llm_route: None,
         method: "GET".to_string(),
         path: path.to_string(),
         query: String::new(),
