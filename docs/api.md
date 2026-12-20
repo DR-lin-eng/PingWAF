@@ -2532,6 +2532,9 @@ Patch semantics: omitted fields keep their current value.
 }
 ```
 
+The optional `llm_gateway_enabled` boolean defaults to `false`. See
+[LLM gateway mode](#llm-gateway-mode) for supported routes and patch semantics.
+
 `waf_enabled` is the explicit engine switch (`true` default). With it off the
 data plane skips managed and custom rules, HTTP protection, automatic
 WAF bans and the monitor downgrades. Other protection layers still apply.
@@ -2600,6 +2603,75 @@ New sites start disabled with values `60`, `5`, and `300`. Upgrading an
 existing site preserves the historical one-hit, 600-second ban. Changing
 that behavior requires Agent 0.33.30 or newer on the site's serving nodes.
 Disabling automatic bans clears the site's WAF-originated bans and counters.
+
+#### LLM gateway mode
+
+Send a partial update to `PUT /sites/{site_id}/waf/settings`. Use the
+`updated_at` value from the last GET to reject stale edits with HTTP 409.
+Send `false` to turn the mode off. No database migration is required.
+
+```json
+{
+  "llm_gateway_enabled": true,
+  "llm_gateway_if_updated_at": "2026-12-20T10:58:00Z"
+}
+```
+
+GET and PUT return the desired `llm_gateway_enabled` value and an
+`llm_gateway_nodes` object. Its `reporting` count covers the last three
+minutes. Of those nodes, `supported` reports a boolean and `enabled` reports
+true. Older agents count only toward `reporting`. Compare these numbers
+with the expected deployment size before relying on a change.
+
+Paths are case sensitive. The edge checks the original method and complete
+path, ignoring the query for route selection. An API key or browser header
+does not select the profile. The following table uses `{base}` for
+`/v1`, `/openai/v1`, `/compatible-mode/v1`, `/api/v1` and `/v1beta/openai`.
+Azure's `/openai/deployments/{deployment}` also supports the compatible
+POST actions in the first six rows.
+
+| API | Matched POST paths |
+| --- | --- |
+| Chat | `{base}/chat/completions`, `/chat/completions`, `/api/chat`, `/v2/chat` |
+| Completions | `{base}/completions`, `/completions` |
+| Responses | `{base}/responses`, `{base}/responses/compact`, `{base}/responses/input_tokens`, `/backend-api/codex/responses` and its `/compact` action |
+| Embeddings, moderation and speech | `{base}/embeddings`, `{base}/moderations`, `{base}/audio/speech`, `/api/embed` |
+| Images | `{base}/images/generations` |
+| Rerank | `{base}/rerank`, `/v2/rerank` |
+| Claude | `/v1/messages`, `/v1/messages/count_tokens` |
+| Gemini | `/v1/models/{model}` and `/v1beta/models/{model}` with `:generateContent`, `:streamGenerateContent`, `:countTokens`, `:embedContent` or `:batchEmbedContents` |
+| Ollama | `/api/generate`, `/api/embeddings` |
+
+GET routes cover `{base}/models`, `{base}/models/{id}`, `{base}/realtime`,
+`{base}/responses`, `{base}/responses/resp_{id}`, `/models`, `/api/tags`,
+`/v1beta/models` and `/backend-api/codex/responses`. A variable path
+segment must begin with an ASCII letter or digit and contain at most 160 ASCII
+letters, digits, periods, hyphens or underscores. Consecutive periods,
+percent escapes and extra segments do not match.
+
+The switch applies the same policy to every matching method and path. The
+proxy inspects the request head and checks byte limits while forwarding. It
+does not read body content for signatures, CRS, custom expressions, upload
+inspection, logging, rewriting or error masking. This applies to non-JSON,
+compressed requests and upstream errors too. See the [deployment
+guide](user-guide.md#llm-gateway-mode) for the handling of mixed expressions,
+streaming, logs and rollback. Model selection and authentication stay with
+the existing gateway.
+
+A client that explicitly accepts `zstd` can receive compressed text, JSON,
+SSE and NDJSON. The gateway flushes each chunk independently of the site's
+ordinary compression switch. Omit Zstd or send `zstd;q=0` to keep the
+original model stream. No request body is decoded for inspection on these
+routes, even with `Content-Encoding: zstd`.
+
+The route list follows the APIs documented for
+[OpenAI streaming](https://developers.openai.com/api/docs/guides/streaming-responses),
+[Claude Messages](https://platform.claude.com/docs/en/api/messages/create),
+[Gemini](https://ai.google.dev/api/generate-content),
+[DeepSeek](https://api-docs.deepseek.com/api/create-chat-completion),
+[DashScope](https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope),
+[Azure OpenAI](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/reference)
+and [Ollama](https://docs.ollama.com/api/chat).
 
 #### `random_path_cc`
 
@@ -3300,7 +3372,7 @@ permission.
 | `type_limits` | Per-content-type single-file caps in MiB, keyed by `html/css/js/image/font/media/other`; a missing key follows `max_file_size_mb`. |
 | `cache_type_policy` | The extension-based category presets (see the chapter intro); `null` when unconfigured — the site then relies solely on its cache rules. |
 | `image_optimization` | Per-site image optimization policy: `enabled`, `formats` (`webp`/`avif`), `png_quality`, `jpeg_quality`, `avif_quality`, `webp_quality` (100 = lossless), `avif_speed`. `null` = never configured; `enabled: false` is a deliberate off. |
-| `response_compression_enabled` | Whether the edge compresses eligible responses for clients that advertise a supported encoding. Defaults to `false`. |
+| `response_compression_enabled` | Enable ordinary edge response compression. The default is `false`. For equal client weights use Zstd, then Brotli, then gzip. [LLM gateway mode](#llm-gateway-mode) negotiates streaming Zstd independently. |
 | `global_max_file_size_mb` | The global single-file ceiling every site-level value is clamped against. |
 | `effective_max_file_size_mb` | The resolved cap this site actually enforces: `min(global, max_file_size_mb?)`. |
 | `cache_enabled` / `rule_count` / `enabled_rule_count` | Whether any cache rule of the site is enabled, and how many rules exist / are enabled. |

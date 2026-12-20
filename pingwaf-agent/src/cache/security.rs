@@ -38,6 +38,8 @@ pub struct WafConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub random_path_cc: Option<proto::RandomPathPolicy>,
     #[serde(default)]
+    pub llm_gateway_enabled: bool,
+    #[serde(default)]
     pub rule_exceptions: Vec<proto::WafRuleException>,
     /// Site-level WAF grading. Defaults keep old on-disk caches (written
     /// before these fields existed) enforcing everything.

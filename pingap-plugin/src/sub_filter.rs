@@ -443,6 +443,9 @@ impl Plugin for SubFilter {
         ctx: &mut Ctx,
         upstream_response: &mut ResponseHeader,
     ) -> pingora::Result<ResponsePluginResult> {
+        if ctx.state.llm_gateway {
+            return Ok(ResponsePluginResult::Unchanged);
+        }
         if let Some(status_codes) = &self.status_codes
             && !status_codes.contains(&upstream_response.status.as_u16())
         {
@@ -474,11 +477,12 @@ impl Plugin for SubFilter {
             // reaching the replacer are plaintext, whatever the header still
             // said when this ran. The gzip branch would decompress them a
             // second time.
-            let encoding = if ctx.upstream_gzip_decoded {
-                ContentEncoding::Plain
-            } else {
-                encoding
-            };
+            let encoding =
+                if ctx.upstream_gzip_decoded || ctx.upstream_zstd_decoded {
+                    ContentEncoding::Plain
+                } else {
+                    encoding
+                };
             // Oversized responses are passed through: the replacer buffers
             // the whole body and copies it once per rule.
             if let Some(value) =

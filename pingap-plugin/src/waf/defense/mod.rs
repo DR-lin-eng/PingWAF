@@ -194,7 +194,10 @@ fn track_response(
         .errors
         .as_ref()
         .filter(|e| {
-            e.mode != "off"
+            // Even an error can be streamed. Keep status-based counters,
+            // but never install the diagnostic body filter on model APIs.
+            data.llm_route.is_none()
+                && e.mode != "off"
                 && !matches!(data.method.as_str(), "HEAD" | "CONNECT")
         })
         .map(|e| shield::Settings {

@@ -34,6 +34,7 @@ mod defense;
 pub(crate) use defense::challenge_signal;
 mod events;
 mod exceptions;
+pub(crate) mod gateway;
 mod headers;
 mod identity;
 mod rate_limit;
@@ -308,6 +309,9 @@ impl Plugin for WafPlugin {
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
     ) -> pingora::Result<Option<HttpResponse>> {
+        if ctx.state.llm_gateway {
+            return Ok(None);
+        }
         self.inspect_body_chunk(session, ctx, body, end_of_stream)
     }
 

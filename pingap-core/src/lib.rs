@@ -37,6 +37,7 @@ pub fn new_internal_error(
 }
 
 mod ctx;
+pub mod encoding;
 mod http_header;
 mod http_response;
 mod notification;

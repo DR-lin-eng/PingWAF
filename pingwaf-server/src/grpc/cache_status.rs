@@ -27,6 +27,14 @@ pub struct DefenseNodes {
     pub supported: usize,
 }
 
+/// Actual switch values from recent heartbeats. Legacy agents have no value.
+#[derive(Debug, Default, Serialize, PartialEq)]
+pub struct GatewayNodes {
+    pub reporting: usize,
+    pub supported: usize,
+    pub enabled: usize,
+}
+
 /// Aggregated cache usage of one site across every edge that reported it.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct SiteCacheStatus {
@@ -65,6 +73,7 @@ struct Report {
     url_cc: Vec<pingwaf_proto::UrlCcStatus>,
     url_admission_supported: bool,
     http_defense_supported: bool,
+    llm_gateway_enabled: Option<bool>,
     random_path_supported: bool,
     random_path: Option<pingwaf_proto::RandomPathStatus>,
     domain: String,
@@ -123,6 +132,7 @@ impl CacheStatusRegistry {
                     adaptive_cc: status.adaptive_cc,
                     url_admission_supported: status.url_admission_supported,
                     http_defense_supported: status.http_defense_supported,
+                    llm_gateway_enabled: status.llm_gateway_enabled,
                     random_path_supported: status.random_path_supported,
                     random_path: status.random_path,
                     url_cc: status
@@ -216,17 +226,26 @@ impl CacheStatusRegistry {
         }).collect()
     }
 
-    pub async fn defense_nodes(&self, site_id: Uuid) -> DefenseNodes {
+    pub async fn defense_nodes(
+        &self,
+        site_id: Uuid,
+    ) -> (DefenseNodes, GatewayNodes) {
         let cutoff = Utc::now() - chrono::Duration::minutes(3);
         let inner = self.inner.read().await;
         let mut nodes = DefenseNodes::default();
+        let mut gateway = GatewayNodes::default();
         for (_, report) in inner.sites.get(&site_id).into_iter().flatten() {
             if report.reported_at >= cutoff {
                 nodes.reporting += 1;
                 nodes.supported += usize::from(report.http_defense_supported);
+                if let Some(enabled) = report.llm_gateway_enabled {
+                    gateway.supported += 1;
+                    gateway.enabled += usize::from(enabled);
+                }
             }
         }
-        nodes
+        gateway.reporting = nodes.reporting;
+        (nodes, gateway)
     }
 
     // Reports carry only bounded counters. Never attach an old row's
@@ -420,6 +439,7 @@ mod tests {
             url_cc: Vec::new(),
             url_admission_supported: false,
             http_defense_supported: false,
+            llm_gateway_enabled: None,
             random_path_supported: false,
             random_path: None,
             tls_client_hello: String::new(),
@@ -473,16 +493,24 @@ mod tests {
         let site = Uuid::new_v4();
         let legacy = Uuid::new_v4();
         let mut report = status(site, "a.test", 0, 0);
-        assert_eq!(cache.defense_nodes(site).await, DefenseNodes::default());
+        assert_eq!(cache.defense_nodes(site).await, Default::default());
         cache.record_heartbeat(legacy, &[report.clone()]).await;
         report.http_defense_supported = true;
+        report.llm_gateway_enabled = Some(true);
         cache.record_heartbeat(Uuid::new_v4(), &[report]).await;
         assert_eq!(
             cache.defense_nodes(site).await,
-            DefenseNodes {
-                reporting: 2,
-                supported: 1
-            }
+            (
+                DefenseNodes {
+                    reporting: 2,
+                    supported: 1
+                },
+                GatewayNodes {
+                    reporting: 2,
+                    supported: 1,
+                    enabled: 1
+                }
+            )
         );
         cache
             .inner
@@ -496,14 +524,21 @@ mod tests {
             .reported_at = Utc::now() - chrono::Duration::minutes(4);
         assert_eq!(
             cache.defense_nodes(site).await,
-            DefenseNodes {
-                reporting: 1,
-                supported: 1
-            }
+            (
+                DefenseNodes {
+                    reporting: 1,
+                    supported: 1
+                },
+                GatewayNodes {
+                    reporting: 1,
+                    supported: 1,
+                    enabled: 1
+                }
+            )
         );
         assert_eq!(
             cache.defense_nodes(Uuid::new_v4()).await,
-            DefenseNodes::default()
+            Default::default()
         );
     }
 

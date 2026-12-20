@@ -40,31 +40,32 @@ pub(super) fn estimated_scan_bytes(request: &RequestData) -> usize {
         .iter()
         .map(|(name, value)| name.len() + value.len())
         .sum();
-    // A compressed body is estimated at what it will decompress to, not at
-    // its wire size: the old `wire * 8` estimate under-counted a gzip form by
-    // three orders of magnitude, so a burst of tiny bodies could reserve far
-    // less than the memory their decompression actually used.
-    let compressed = request.headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("content-encoding")
-            && value.split(',').any(|token| {
-                matches!(
-                    token.trim().to_ascii_lowercase().as_str(),
-                    "gzip" | "x-gzip" | "deflate"
-                )
-            })
-    });
-    let body_bytes = request.body.as_ref().map_or(0, |body| {
+    let body_bytes = request.inspection_body().map_or(0, |body| {
         if body.is_empty() {
             return 0;
         }
+        let mut compressed = false;
+        let mut zstd = false;
+        for (name, value) in &request.headers {
+            if name.eq_ignore_ascii_case("content-encoding") {
+                for token in value.split(',').map(str::trim) {
+                    zstd |= token.eq_ignore_ascii_case("zstd");
+                    compressed |= zstd
+                        || ["gzip", "x-gzip", "deflate"]
+                            .iter()
+                            .any(|s| token.eq_ignore_ascii_case(s));
+                }
+            }
+        }
         let decoded = if compressed {
-            body.len()
-                .saturating_mul(100)
-                .min(crate::normalize::body::MAX_DECOMPRESSED_BODY)
+            crate::normalize::body::decompression_cap(body.len())
         } else {
             body.len()
         };
-        decoded.saturating_mul(8).clamp(4 * 1024, 4 * 1024 * 1024)
+        // One decoder is active at a time. Account for a Zstd history
+        // window even if the compressed request itself is only a few bytes.
+        let window = if zstd { 1 << 23 } else { 0 };
+        window + decoded.saturating_mul(8).clamp(4 * 1024, 4 * 1024 * 1024)
     });
     request
         .path

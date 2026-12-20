@@ -1,7 +1,7 @@
 use super::*;
 
 /// The control plane's bool must survive the proto -> agent cache
-/// conversion; the cached-rules bundle is what `src/pingwaf.rs` reads
+/// conversion; the cached-rules bundle is what `src/pingwaf/config/` reads
 /// when it decides whether to attach the compression plugin.
 #[test]
 fn response_compression_reaches_the_agent_cache() {

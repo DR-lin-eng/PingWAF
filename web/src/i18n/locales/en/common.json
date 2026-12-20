@@ -1,4 +1,17 @@
 {
+  "llmGateway": {
+    "title": "LLM gateway mode",
+    "hint": "Skip request and response body inspection on matched APIs. An explicit Zstd offer enables per-chunk compression and flushing. Otherwise, stream directly. Bans, authentication, rate and size limits still apply.",
+    "scope": "View supported APIs and protections",
+    "providers": "Supports OpenAI-compatible APIs, Claude, Gemini, DeepSeek, Qwen, Azure OpenAI and Ollama. Only specific method and path pairs qualify. Examples include the following routes.",
+    "policy": "Built-in rules, CRS, custom rules and upload checks do not read bodies. Path, query and header checks still apply. Other paths keep their original policies.",
+    "privacy": "Shared caching, body rewriting and error masking are disabled. Remove sensitive errors at the origin. Access logs omit raw request and upstream response headers, query strings and both bodies.",
+    "coverage": "Enabled on {{enabled}} of {{reporting}} nodes reporting in the last 3 minutes",
+    "upgrade": "{{legacy}} need an upgrade",
+    "syncing": "Waiting for nodes to sync",
+    "noReports": "No reports in the last 3 minutes",
+    "upgradeServer": "Upgrade the control plane to use this mode"
+  },
   "a11y": {
     "breadcrumb": "Breadcrumb",
     "openNavigation": "Open navigation",
@@ -584,7 +597,7 @@
         "isRegex": "Regex",
         "addRule": "Add rule",
         "removeRule": "Remove rule",
-        "gzipHint": "Replacements do not apply to compressed responses (gzip/br).",
+        "gzipHint": "Replacement supports gzip, deflate, Brotli and Zstd. LLM gateway routes skip body replacement.",
         "empty": "No replacement rules. Add one to start replacing response bodies."
       },
       "cloneDomainConflict": "This domain is already in use by another site.",
@@ -1313,7 +1326,7 @@
       },
       "compressionTitle": "Response compression",
       "compressionSwitch": "Compress responses at the edge",
-      "compressionHint": "Use gzip, Brotli, or Zstandard for eligible responses when the client supports it. Works with caching on or off.",
+      "compressionHint": "Respect client weights for ordinary responses. Ties favor Zstd, then Brotli, then gzip. Works with caching on or off. LLM gateway streams negotiate separately and flush each chunk.",
       "compressionSaved": "Response compression setting saved",
       "imageOptimTitle": "Image optimization",
       "imageOptimHint": "Re-encode JPEG and PNG responses into a smaller format the browser already accepts. Runs after the cache: a hit is served as stored, a miss is optimized on the way out.",

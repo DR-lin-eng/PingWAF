@@ -400,7 +400,9 @@ impl ErrorPagePlugin {
         ctx: &mut Ctx,
         upstream_response: &mut ResponseHeader,
     ) -> pingora::Result<ResponsePluginResult> {
-        if ctx.get_modify_body_handler(PLUGIN_ID).is_some() {
+        if ctx.state.llm_gateway
+            || ctx.get_modify_body_handler(PLUGIN_ID).is_some()
+        {
             return Ok(ResponsePluginResult::Unchanged);
         }
 

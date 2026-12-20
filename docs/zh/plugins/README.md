@@ -25,7 +25,7 @@ plugins = ["pingPath"]
 
 ## 生命周期步骤
 
-Pingap 将 `pingap-proxy/src/server.rs` 中的 pingora 回调映射为五个 `PluginStep`。每个插件实例在请求的**恰好一个**步骤运行：
+Pingap 将 `pingap-proxy/src/server/hooks.rs` 中的 pingora 回调映射为五个 `PluginStep`。每个插件实例在请求的**恰好一个**步骤运行：
 
 | 步骤 | 运行时机 | 典型用途 |
 | --- | --- | --- |

@@ -92,13 +92,10 @@ untouched (body *and* headers), and a debug line is logged.
 
 ### Proxy-level decompression runs first
 
-The proxy may decompress an origin's gzip response **before** the plugin
-chain runs: it injects `Accept-Encoding: gzip` on behalf of clients that sent
-no `Accept-Encoding` (`[basic] upstream_accept_encoding`, on by default) and
-undoes the encoding for those clients. In that case `sub_filter` sees the
-plaintext, whatever the response header still said — the proxy's
-decoded-response flag makes the plugin take the plaintext branch, so the body
-is never decompressed twice.
+For clients without an encoding preference, the proxy can negotiate Zstd
+or gzip with the origin. It undoes that coding before the plugin chain runs,
+so `sub_filter` sees plaintext and skips its own decoder. See
+[origin compression](../../docs/deployment.md#origin-compression-upstream_accept_encoding).
 
 ## Usage notes
 

@@ -289,7 +289,9 @@ impl Plugin for ImageOptim {
         // Only a plain 200 image response is rewritten: a 304 carries no body,
         // a HEAD has no body to convert, and a 206 range would be broken by
         // re-encoding the slice.
-        if upstream_response.status != http::StatusCode::OK {
+        if ctx.state.llm_gateway
+            || upstream_response.status != http::StatusCode::OK
+        {
             return Ok(ResponsePluginResult::Unchanged);
         }
         if session.req_header().method == http::Method::HEAD {

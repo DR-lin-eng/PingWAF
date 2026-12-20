@@ -122,6 +122,8 @@ impl Default for WafEngineConfig {
 /// Input data for a single inspection.
 #[derive(Debug, Clone)]
 pub struct RequestData {
+    /// Selected once from the site's switch and the original request target.
+    pub llm_route: Option<crate::llm::Route>,
     pub method: String,
     pub path: String,
     /// Raw query string (without the leading `?`).
@@ -143,8 +145,28 @@ pub struct RequestData {
 }
 
 impl RequestData {
+    /// The edge never stages gateway bodies. Keep the same contract for
+    /// direct engine callers that already hold the request bytes.
+    pub(super) fn inspection_body(&self) -> Option<&[u8]> {
+        if self.llm_route.is_some() {
+            None
+        } else {
+            self.body.as_deref()
+        }
+    }
+
+    /// Model providers also accept credentials in the query string.
+    pub fn log_query(&self) -> String {
+        if self.llm_route.is_some() {
+            String::new()
+        } else {
+            self.query.clone()
+        }
+    }
+
     pub fn new(method: impl Into<String>, path: impl Into<String>) -> Self {
         Self {
+            llm_route: None,
             method: method.into(),
             path: path.into(),
             query: String::new(),

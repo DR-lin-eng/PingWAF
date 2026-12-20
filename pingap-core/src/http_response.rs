@@ -247,6 +247,28 @@ impl HttpResponse {
             .finish())
     }
 
+    /// Generic errors shared by the proxy and its API-facing policy gates.
+    /// Never include the internal error chain, a rule detail or a request URI.
+    pub fn api_error_body(status: u16, request_id: &str) -> Bytes {
+        let code = match status {
+            400 => "bad_request",
+            401 => "authentication_required",
+            403 => "request_blocked",
+            404 => "not_found",
+            408 => "request_timeout",
+            413 => "payload_too_large",
+            415 => "unsupported_media_type",
+            429 => "rate_limited",
+            431 => "headers_too_large",
+            502 => "bad_gateway",
+            504 => "gateway_timeout",
+            _ => "service_unavailable",
+        };
+        serde_json::json!({"error":code, "request_id":request_id})
+            .to_string()
+            .into()
+    }
+
     /// Creates a JSON response with a specified status code by serializing the given value.
     pub fn try_from_json_status<T>(
         value: &T,

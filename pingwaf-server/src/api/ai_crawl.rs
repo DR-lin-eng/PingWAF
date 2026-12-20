@@ -13,7 +13,7 @@
 //!
 //! The generated files are rendered here, at configuration-build time, and
 //! pushed as text: the data plane answers `/robots.txt` and `/llms.txt` from
-//! an exact-path `mock` location (see `src/pingwaf.rs`), so neither file costs
+//! an exact-path `mock` location (see `src/pingwaf/config/site_plugins.rs`), so neither file costs
 //! anything on the request path.
 
 use axum::extract::{Path, Query, State};

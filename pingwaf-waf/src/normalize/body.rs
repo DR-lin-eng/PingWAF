@@ -9,11 +9,9 @@
 //!   no JSON unpacking, no decoded value at all. Binary bodies are exactly
 //!   what a file upload or a protobuf endpoint looks like, so the fix is to
 //!   always produce scannable text rather than to always reject.
-//! * **Compressed bodies.** `Content-Encoding: gzip` (or `deflate`) was
-//!   never undone on the request path — the response compression plugin has
-//!   `flate2`, the inspection side did not — so the detectors saw the
-//!   deflate stream, which is binary and took the same early exit. `gzip` is
-//!   the encoding real clients use on request bodies.
+//! * **Compressed bodies.** Decode gzip, deflate and Zstd before inspection.
+//!   Unsupported or broken encodings are reported, including when a valid
+//!   prefix could still be scanned.
 //!
 //! Decompression is bounded. A request body is attacker-controlled and
 //! `gzip` expands at roughly 1000:1, so the decoder reads through a
@@ -24,9 +22,7 @@
 //! staged out by the caller's own `max_body_size` cap.
 
 use std::borrow::Cow;
-use std::io::Read;
-
-use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+mod codec;
 
 use crate::normalize::url::bytes_to_scannable;
 
@@ -53,7 +49,7 @@ const MIN_EXPANSION_FLOOR: usize = 64 * 1024;
 
 /// Decompression ceiling for one body, bounded by both the ratio and the
 /// absolute cap.
-fn decompression_cap(input_len: usize) -> usize {
+pub(crate) fn decompression_cap(input_len: usize) -> usize {
     input_len
         .saturating_mul(MAX_EXPANSION_RATIO)
         .clamp(MIN_EXPANSION_FLOOR, MAX_DECOMPRESSED_BODY)
@@ -125,19 +121,21 @@ pub fn decode_body<'a>(
     body: &'a [u8],
 ) -> Option<DecodedBody<'a>> {
     let content_type = header_value(headers, "content-type");
-    // An encoding we cannot undo is a hole, not a body to scan: say so
-    // instead of handing the compressed bytes to the detectors. This also
-    // covers `br, gzip`, where the old `?` discarded a gzip layer that had
-    // already decoded.
-    if let Some(unsupported) = unsupported_encoding(headers) {
-        return Some(DecodedBody {
-            text: text_from_bytes(body),
-            inspection: BodyInspection::Uninspected {
-                reason: format!("unsupported-content-encoding:{unsupported}"),
-            },
-        });
-    }
-    if let Some(decoded) = decompress(headers, body) {
+    let decoded = match codec::decode(headers, body) {
+        Ok(value) => value,
+        Err(reason) => {
+            return Some(DecodedBody {
+                text: text_from_bytes(body),
+                inspection: BodyInspection::Uninspected { reason },
+            })
+        },
+    };
+    if let Some(codec::Decoded {
+        bytes: decoded,
+        limit,
+        incomplete,
+    }) = decoded
+    {
         let cap = decompression_cap(body.len());
         // Charset applies to the decoded octets, not the wire bytes, so the
         // `Content-Encoding` layer is undone first (RFC 9110).
@@ -153,14 +151,18 @@ pub fn decode_body<'a>(
             Ok(text) => text,
             Err(err) => bytes_to_scannable(err.as_bytes()),
         };
-        let inspection = if truncated {
+        let inspection = if incomplete {
+            BodyInspection::Uninspected {
+                reason: "incomplete-content-encoding".into(),
+            }
+        } else if truncated || limit.is_some() {
             BodyInspection::Prefix {
                 checked: decoded_len,
-                reason: if cap < MAX_DECOMPRESSED_BODY {
+                reason: limit.unwrap_or(if cap < MAX_DECOMPRESSED_BODY {
                     PrefixReason::ExpansionRatio
                 } else {
                     PrefixReason::DecompressedCap
-                },
+                }),
             }
         } else {
             BodyInspection::Inspected
@@ -194,20 +196,6 @@ fn text_from_bytes<'a>(body: &'a [u8]) -> Cow<'a, str> {
         Ok(text) => Cow::Borrowed(text),
         Err(_) => Cow::Owned(bytes_to_scannable(body)),
     }
-}
-
-/// The first `Content-Encoding` layer this build cannot undo, if any.
-fn unsupported_encoding(headers: &[(String, String)]) -> Option<&str> {
-    let raw = header_value(headers, "content-encoding")?;
-    raw.split(',')
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .find(|token| {
-            !matches!(
-                token.to_ascii_lowercase().as_str(),
-                "identity" | "gzip" | "x-gzip" | "deflate"
-            )
-        })
 }
 
 /// First value of `name` in `headers`, case-insensitively.
@@ -283,90 +271,6 @@ fn transcode_to_utf8(
         })
         .collect();
     Some(String::from_utf16_lossy(&units).into_bytes())
-}
-
-/// The encodings whose place in a request body we can undo.
-///
-/// `identity` needs no work and is dropped from the list rather than
-/// rejected: a client that sends `Content-Encoding: identity` is asking for
-/// exactly the bytes it sent. `br` / `zstd` request bodies are not something
-/// browsers produce, and a decoder for them is not pulled in for that.
-fn decode_one(encoding: &str, bytes: &[u8]) -> Option<Vec<u8>> {
-    match encoding {
-        "gzip" | "x-gzip" => read_bounded(GzDecoder::new(bytes), bytes.len()),
-        // `deflate` means zlib-wrapped per RFC 9110, but a long tail of
-        // clients (and older proxies) emit a bare deflate stream. Try the
-        // spec form first, then the raw form.
-        "deflate" => read_bounded(ZlibDecoder::new(bytes), bytes.len())
-            .or_else(|| read_bounded(DeflateDecoder::new(bytes), bytes.len())),
-        _ => None,
-    }
-}
-
-/// Read a decoder to the end, stopping at [`MAX_DECOMPRESSED_BODY`].
-///
-/// The initial capacity is derived from the compressed input, but capped:
-/// a 64 KiB gzip body usually expands to far less than a megabyte, and
-/// preallocating the full scan ceiling for every request would raise the
-/// concurrent RSS more than it saves in reallocation.
-///
-/// `None` when the stream produced no output and failed. A truncated stream
-/// that already yielded bytes is returned as a prefix: the upstream staging
-/// cap can cut a gzip body mid-stream, and discarding the decoded prefix
-/// would send the compressed bytes to the detectors instead of the payload.
-fn read_bounded<R: Read>(reader: R, input_len: usize) -> Option<Vec<u8>> {
-    let cap = decompression_cap(input_len);
-    let initial = input_len
-        .saturating_mul(4)
-        .clamp(4 * 1024, 64 * 1024)
-        .min(cap);
-    let mut out = Vec::with_capacity(initial);
-    match reader.take(cap as u64).read_to_end(&mut out) {
-        Ok(_) => Some(out),
-        Err(_) if !out.is_empty() => Some(out),
-        Err(_) => None,
-    }
-}
-
-/// Returns the decompressed body, or `None` when there is nothing to undo.
-///
-/// Encodings are applied in the order they were applied on the wire, so they
-/// are undone in reverse: `Content-Encoding: gzip, deflate` on the wire means
-/// gzip-then-deflate was applied, and the body is deflate-decoded first.
-/// An unknown encoding anywhere in the chain leaves the whole body alone
-/// rather than guessing at the layer order — the caller then scans the
-/// encoded bytes, which keeps a body we cannot read from silently becoming a
-/// body nobody looks at.
-fn decompress(headers: &[(String, String)], body: &[u8]) -> Option<Vec<u8>> {
-    let raw = headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
-        .map(|(_, value)| value.as_str())?;
-
-    let layers: Vec<&str> = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .collect();
-    // A legitimate request uses at most one or two encodings. More layers
-    // turn a tiny wire body into repeated megabyte decodes; reject rather
-    // than expanding.
-    if layers.len() > 4 {
-        return None;
-    }
-    let mut layers = layers;
-    // Applied last on the wire, undone first.
-    layers.reverse();
-
-    let mut current: Option<Vec<u8>> = None;
-    for layer in layers {
-        if layer.eq_ignore_ascii_case("identity") {
-            continue;
-        }
-        let input = current.as_deref().unwrap_or(body);
-        current = Some(decode_one(&layer.to_ascii_lowercase(), input)?);
-    }
-    current
 }
 
 #[cfg(test)]
@@ -473,6 +377,33 @@ mod tests {
     }
 
     #[test]
+    fn zstd_is_bounded_and_supports_multiple_fields_and_frames() {
+        let mut bytes = zstd::stream::encode_all(&b"hello"[..], 1).unwrap();
+        bytes.extend(zstd::stream::encode_all(&b" world"[..], 1).unwrap());
+        let mut headers = header("Content-Encoding", "ZsTd");
+        let decoded = decode_body(&headers, &bytes).unwrap();
+        assert_eq!(decoded.text, "hello world");
+        assert_eq!(decoded.inspection, BodyInspection::Inspected);
+        headers.push(("content-encoding".into(), "gzip".into()));
+        assert_eq!(
+            decode_body(&headers, &gzip(&bytes)).unwrap().text,
+            "hello world"
+        );
+        let raw = vec![b'a'; MAX_DECOMPRESSED_BODY + 1];
+        let compressed = zstd::stream::encode_all(raw.as_slice(), 1).unwrap();
+        let decoded = decode_body(&headers[..1], &compressed).unwrap();
+        assert_eq!(decoded.text.len(), decompression_cap(compressed.len()));
+        assert!(matches!(decoded.inspection, BodyInspection::Prefix { .. }));
+        for invalid in [&b"bad zstd"[..], &bytes[..bytes.len() - 2]] {
+            let decoded = decode_body(&headers[..1], invalid).unwrap();
+            assert!(matches!(
+                decoded.inspection,
+                BodyInspection::Uninspected { .. }
+            ));
+        }
+    }
+
+    #[test]
     fn identity_encoding_scans_the_wire_bytes() {
         let decoded =
             decode_body(&header("content-encoding", "identity"), b"raw")
@@ -520,10 +451,6 @@ mod tests {
         // 1 KiB input cannot expand past 100 KiB even from an infinite
         // reader.
         assert_eq!(decompression_cap(1024), 100 * 1024);
-        let out = read_bounded(std::io::repeat(b'A'), 1024)
-            .expect("an infinite reader still yields bytes");
-        assert_eq!(out.len(), 100 * 1024);
-
         // A tiny input is floored, not ratio-limited: the ratio says nothing
         // about intent below the default staging size.
         assert_eq!(decompression_cap(16), MIN_EXPANSION_FLOOR);

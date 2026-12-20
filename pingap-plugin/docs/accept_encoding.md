@@ -20,13 +20,14 @@ Two problems this solves:
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `category` | string | — | Must be `accept_encoding`. |
-| `encodings` | string | `""` | Comma-separated list of encodings to keep, **in priority order**. |
+| `encodings` | string or string array | `""` | Comma-separated list of encodings to keep, **in priority order**. |
 | `only_one_encoding` | bool | `false` | Keep only the first encoding the client actually accepts. |
 
-The output header is built by walking `encodings` in order and keeping those the
-client listed, so the resulting order is yours, not the client's. Matching is
-done on comma/`;` token boundaries and honours `q=0`, so `x-gzip` does not match
-`gzip` and `gzip;q=0` is treated as "not acceptable".
+The plugin supports comma-separated strings and TOML arrays. It respects
+quality weights across repeated header fields, then uses the configured order
+to break ties. The built-in list prefers Zstd, then Brotli, then gzip.
+An explicit refusal wins over a wildcard. With `only_one_encoding` enabled
+the best acceptable choice is sent.
 
 If the client sent no `Accept-Encoding` at all the plugin does nothing. If none
 of the configured encodings are acceptable, the header is removed entirely.

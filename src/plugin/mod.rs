@@ -146,7 +146,7 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 /// - Accept-Encoding adjustment
 pub fn get_builtin_proxy_plugins() -> Vec<(String, PluginConf)> {
     vec![
-        // default level, gzip:6 br:6 zstd:3
+        // Built-in levels for ordinary HTTP responses.
         (
             "pingap:compression".to_string(),
             toml::from_str::<PluginConf>(
@@ -167,7 +167,7 @@ remark = "Compression for http, support zstd:6, br:6, gzip:6"
 category = "compression"
 gzip_level = 6
 br_level = 6
-zstd_level = 6 
+zstd_level = 6
 mode = "upstream"
 remark = "Compression for upstream response, support zstd:6, br:6, gzip:6"
 "###,

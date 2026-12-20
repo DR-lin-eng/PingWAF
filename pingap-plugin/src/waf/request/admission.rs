@@ -225,7 +225,7 @@ impl Request<'_> {
                 scheme: self.data.scheme.clone(),
                 protocol: self.data.protocol.clone(),
                 path: self.data.path.clone(),
-                query: self.data.query.clone(),
+                query: self.data.log_query(),
                 user_agent: self.user_agent.clone(),
                 country_code: self
                     .data

@@ -8,6 +8,21 @@
 > 属于 **Unreleased**（见 [`CHANGELOG.md`](../../CHANGELOG.md)）行为；英文版
 > 现已同步这些变更，本镜像与之保持一致。
 
+## LLM 网关模式
+
+在 **站点 → Web 防护 → WAF 引擎 · 检测** 打开 **LLM 网关模式**。开关默认关闭，适合在同一域名下同时提供模型接口和管理页面的站点。它不改写上游地址、密钥、模型或站点原有的检测开关。关闭后新请求沿用原有策略。
+
+命中接口后，PingWAF 在收到请求头时完成检查，按块转发请求和响应，**不审查、暂存或记录双向正文**。即使开启深度检测、CRS、上传扩展名规则或报错脱敏，也不会等待完整正文。请仅在这些路径确实由模型网关处理时启用。
+
+- **匹配范围** 只看原始方法和完整路径。支持 OpenAI 兼容接口、Claude Messages、Gemini、DeepSeek、通义千问、Azure OpenAI 和 Ollama 等，详见[接口清单](../api.md#llm-gateway-mode)。`/v1/admin`、`/v1/files`、额外后缀和任意自定义前缀沿用原策略。
+- **规则边界** 路径、查询参数、请求头、IP 封禁、认证和 CC 限额仍按站点策略执行。正文条件视为未知，取反后也不能单独触发拦截或放行。混合规则中可独立成立的非正文分支仍然有效。触发访问质询返回 JSON 403，触发 CC 质询返回带 `Retry-After` 的 JSON 429。
+- **请求大小** 仍执行站点和部署的字节上限。有明确长度的超限请求在转发前返回 413。流式请求按块计数，超限时停止转发，之前的字节可能已到达源站。
+- **Zstd 流式响应** 独立于普通站点压缩开关。客户端在 `Accept-Encoding` 中明确接受 `zstd` 时，边缘为文本、JSON、SSE 和 NDJSON 响应创建单独的压缩流，每收到一块立即刷新。省略或拒绝 Zstd 时直接转发。已编码响应、范围请求、协议升级和 `no-transform` 保持原表示。
+- **回源与错误** 当客户端允许时，网关向上游请求 `identity` 编码，并在响应中设置 `X-Accel-Buffering: no`。跳过共享缓存、正文替换和敏感报错检查。请在源站隐藏敏感报错。外部 CDN 或源站仍可能自行缓冲。
+- **日志** 站点访问日志不保存原始请求头、上游响应头、查询串、来源页及双向正文。保留来源 IP、User-Agent、请求 ID、状态和字节统计。OpenTelemetry 的 HTTP 地址属性只记录路径。上游和外部日志需单独管理。
+
+**升级与回退** 请先升级控制面和服务节点。页面统计最近 3 分钟上报的节点，旧节点忽略此开关。启动时节点可能短暂使用旧缓存，切换后请确认所有预期节点已上报并生效，再接入敏感流量。降级前关闭开关并等节点同步。关闭不会删除历史日志。
+
 ## HTTP 防护
 
 进入 **站点 → Web 防护 → HTTP 防护**。先确认真实来源 IP 和可信代理范围，再检查页面显示的节点支持情况。节点数只包括最近 3 分钟上报该站点的节点。应先升级全部服务节点，旧节点会忽略新的过滤选项。
@@ -690,12 +705,14 @@ pingwaf-tunnel status [--config PATH]
 
 ## 缓存与响应压缩（Cache & response compression）
 
-站点可在控制台 **缓存 → 响应压缩** 开启按站点的响应压缩：客户端支持 gzip、Brotli 或 Zstandard 时，边缘压缩符合条件的响应。开关默认关闭，与缓存规则无关（缓存命中时同样生效）。
+进入 **站点 → 缓存 → 响应压缩** 开启普通响应压缩。默认关闭，缓存命中和未命中时都可用。按客户端 `q` 权重选择编码，权重相同时优先 **Zstd → Brotli → gzip**。例如 `gzip, br, zstd` 选择 Zstd，`zstd;q=0, gzip` 选择 gzip。控制台也支持相同的优先顺序。
 
-- `no-transform`、`206`/`Content-Range` 与 `text/event-stream` 响应不压缩（事件流被压缩器缓冲会延迟推送）。
+- 普通站点的 SSE、NDJSON、范围响应和 `no-transform` 不压缩。[LLM 网关模式](#llm-网关模式) 单独协商逐块刷新的 Zstd 流。
+- 普通请求没有指定编码时，默认回源优先请求 Zstd 并兼容 gzip，代理向客户端发送解压后的数据。可将 `[basic] upstream_accept_encoding` 设为 `"gzip"`、`"zstd"` 或 `""`，分别指定单一编码或关闭注入。详见[回源压缩](../deployment.md#origin-compression-upstream_accept_encoding)。
+- 普通站点开启正文检查时，支持有上限的 Zstd 解码。解压结果仅用于检查，上游仍收到原始请求字节。
 - 普通响应补 `Vary: Accept-Encoding`，避免共享缓存把未压缩响应复用给接受压缩的客户端。
 - 压缩可能放大 BREACH 类侧信道：响应中同时含机密信息和用户可控输入时请保持关闭。
-- 配置经 `PUT /sites/{site_id}/cache/settings` 的 `response_compression_enabled` 字段保存。
+- 配置经 `PUT /sites/{site_id}/cache-settings` 的 `response_compression_enabled` 字段保存。
 
 ## 安全相关摘要（Security）
 
@@ -727,7 +744,7 @@ pingwaf-tunnel status [--config PATH]
 名称与预填条件。条件命中的请求会跳过所选规则，其余 WAF 检测继续生效。保存后可在站点
 的自定义规则列表管理豁免。创建前请升级提供该站点服务的代理节点。
 
-访问日志会**原样**保存请求/响应头（含 `Authorization`、`Cookie`、`Set-Cookie`）与最多 8 KiB 的 body，
+除 [LLM 网关模式](#llm-网关模式)等明确限制记录的场景外，访问日志会**原样**保存请求/响应头（含 `Authorization`、`Cookie`、`Set-Cookie`）与最多 8 KiB 的 body，
 默认保留 180 天。请把 PostgreSQL 与 Elasticsearch 视作凭据存储：限制读取、加密备份、按需缩短保留期，
 不需要 body 时用 `--max-body-log-size 0` 关闭。详见英文
 [Log Management](../user-guide.md#log-management) 与 [Log Retention](../user-guide.md#log-retention)。

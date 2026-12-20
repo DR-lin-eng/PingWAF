@@ -6,6 +6,22 @@
 > `pingwaf-server`, `pingwaf-agent`, `pingwaf-waf`, `pingwaf-challenge`,
 > `pingwaf-profiler`, `pingwaf-system` and `pingwaf-tunnel`.
 
+## Where to change the data plane
+
+| Responsibility | Source |
+| --- | --- |
+| CLI entry points and operating modes | [pingwaf.rs](../src/pingwaf.rs) and [options.rs](../src/pingwaf/options.rs) |
+| Convert the rule cache into origins, routes, certificates, listeners and ordered plugin chains | [config](../src/pingwaf/config/mod.rs) |
+| Initialize the proxy and update live providers | [data_plane.rs](../src/pingwaf/data_plane.rs) and [reload.rs](../src/pingwaf/reload.rs) |
+| Proxy types, listener setup and Pingora callbacks | [server.rs](../pingap-proxy/src/server.rs), [listener.rs](../pingap-proxy/src/server/listener.rs) and [hooks.rs](../pingap-proxy/src/server/hooks.rs) |
+| Routing, filters and upstream selection | [routing.rs](../pingap-proxy/src/server/routing.rs), [plugins.rs](../pingap-proxy/src/server/plugins.rs) and [upstream.rs](../pingap-proxy/src/server/upstream.rs) |
+| Model endpoint matching and streaming | [LLM routes](../pingwaf-waf/src/llm/mod.rs), [inspection.rs](../pingap-plugin/src/waf/request/inspection.rs) and [gateway.rs](../pingap-proxy/src/server/gateway.rs) |
+
+The startup path waits for usable rules. A reload also applies an empty
+snapshot so that removing the last site unloads its routes. Keep these two
+cases separate when editing the configuration builder. See the
+[request lifecycle](http-lifecycle.md) for the order of the proxy phases.
+
 ## Trust boundaries
 
 PingWAF adds a control plane on top of the pingap proxy engine. The security

@@ -17,7 +17,7 @@
 | 变化 | 行为 | 测试义务 |
 |---|---|---|
 | 托管规则集 | 共定义 15 条；Normal 档装配 13 条，`PINGWAF-1061`、`PINGWAF-1070` 仅 Strict 装配（`pingwaf-waf/src/rules/managed.rs`） | 断言两档装配条数；Strict-only 规则在 Normal 档必须永不命中 |
-| 请求体解压 | 解码 `gzip` / `x-gzip` / `deflate`，上限 1 MiB（`MAX_DECOMPRESSED_BODY`）；`br`、`zstd` **不解码**并标记为未检测（`normalize/body.rs`） | 压缩载荷必须拦得住；超限必须截断并标记，不能静默放行；不支持的编码必须可观测 |
+| 请求体解压 | 解码 `gzip` / `x-gzip` / `deflate` / `zstd`，上限 1 MiB（`MAX_DECOMPRESSED_BODY`）；`br` **不解码**并标记为未检测（`normalize/body.rs`） | 压缩载荷必须拦得住；超限必须截断并标记，不能静默放行；不支持的编码必须可观测 |
 | 资源上限 | 表达式：16 KiB / 512 token / 深度 64 / 正则缓存 4 MiB / 512 条。归一化：query 256 对、解码值 2 048 个、单值 8 KiB、JSON 深度 6、64 值 × 4 KiB、multipart 64 段、b64 深度 2、16 KiB。进程扫描预算：默认 128 MiB，clamp 8 MiB – 1 GiB（`engine/mod.rs`） | 上限必须截断、不得 panic、不得静默 fail-open；预算耗尽时仍须扫描头部与 URI |
 | 监听降级 | 分类（`monitor_categories`）、后端栈（`monitor_stacks`）、单规则三类监听只进总分、不进拦截分（`engine/mod.rs`、`pingap-plugin/src/waf.rs`） | 监听集为空时判决必须与旧实现逐位一致；被降级的命中必须在判决详情里可见 |
 | `advanced_mode` | 等价于 Strict 档 + 请求体检测；设置后忽略 `level` | 与 `level = "strict"` + `inspect_body = true` 做路径等价性检查 |
@@ -46,7 +46,7 @@ graph TB
 | 区域 | 必测内容 |
 |---|---|
 | normalize | query / form / JSON / header / cookie / path 各入口；`+` 仅在表单值中按空格解码；overlong UTF-8；percent 复解码 |
-| body | gzip、deflate、多层编码、1 MiB 上限、截断流、不支持的 `br`/`zstd` |
+| body | gzip、deflate、多层编码、1 MiB 上限、截断流、Zstd 帧及窗口限制、不支持的 `br` |
 | expression | token / 深度 / 体积上限；编译失败必须上报，不得静默丢弃 |
 | signatures | leftmost-longest 匹配语义；needle 族；档位门控（`strict_only`） |
 | 引擎判决 | pass / monitor / block / challenge 优先级；Stage-1 critical 短路；监听子集不计入拦截分 |

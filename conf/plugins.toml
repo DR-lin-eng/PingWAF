@@ -242,7 +242,8 @@ gzip_level = 6
 # Compression level for Zstandard encoding (1-19)
 # Higher values = better compression but more CPU usage
 # Default `None`
-# zstd_level = 6
+# Prefer Zstd when the client gives multiple codecs equal weight.
+zstd_level = 3
 
 
 ###

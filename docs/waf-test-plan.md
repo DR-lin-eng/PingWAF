@@ -23,7 +23,7 @@ one carries its own test obligation.
 | Change | Behaviour | Test obligation |
 |---|---|---|
 | Managed rule set | 15 rules defined; Normal assembles 13, `PINGWAF-1061` and `PINGWAF-1070` are Strict-only (`pingwaf-waf/src/rules/managed.rs`) | Assert both normal and strict assembly counts; a Strict-only rule must never fire on the Normal tier |
-| Request-body decompression | `gzip` / `x-gzip` / `deflate` decoded, capped at 1 MiB (`MAX_DECOMPRESSED_BODY`); `br` and `zstd` are **not** decoded and are reported as uninspected (`normalize/body.rs`) | Compressed payload must be detected; oversize body must be truncated and marked, not silently passed; unsupported encoding must be observable |
+| Request-body decompression | `gzip` / `x-gzip` / `deflate` / `zstd` decoded, capped at 1 MiB (`MAX_DECOMPRESSED_BODY`); `br` is unsupported and reported as uninspected (`normalize/body.rs`) | Compressed payload must be detected; oversize body must be truncated and marked, not silently passed; unsupported encoding must be observable |
 | Resource ceilings | Expression: 16 KiB / 512 tokens / depth 64 / 4 MiB regex cache / 512 entries. Normalisation: 256 query pairs, 2 048 decoded values, 8 KiB per value, JSON depth 6, 64 values, 4 KiB each, 64 multipart parts, b64 depth 2, 16 KiB. Process scan budget: 128 MiB default, clamped 8 MiB – 1 GiB (`engine/mod.rs`) | Ceiling must truncate, never panic and never fail open silently; budget exhaustion must keep scanning headers and URI |
 | Monitor downgrade | Category (`monitor_categories`), backend stack (`monitor_stacks`) and single-rule monitors feed the total score but not the blocking score (`engine/mod.rs`, `pingap-plugin/src/waf.rs`) | An empty monitor set must be bit-identical to the previous behaviour; a downgraded hit must stay visible in the verdict detail |
 | `advanced_mode` | Equivalent to Strict tier plus body inspection; `level` is ignored when set | Path-equivalence check against `level = "strict"` + `inspect_body = true` |
@@ -55,7 +55,7 @@ Required coverage per area:
 | Area | Required assertions |
 |---|---|
 | normalize | query / form / JSON / header / cookie / path entry points; `+` as space in form values only; overlong UTF-8; percent re-decoding |
-| body | gzip, deflate, layered encoding, 1 MiB cap, truncated stream, unsupported `br`/`zstd` |
+| body | gzip, deflate, layered encoding, 1 MiB cap, truncated stream, Zstd frame and window bounds, unsupported `br` |
 | expression | token, depth and size ceilings; compile failure is reported, not silently dropped |
 | signatures | leftmost-longest matching; needle families; tier gating (`strict_only`) |
 | engine verdict | pass / monitor / block / challenge precedence; Stage-1 critical short-circuit; monitor subsets excluded from the blocking score |

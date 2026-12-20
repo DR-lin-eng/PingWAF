@@ -95,8 +95,8 @@ class Origin(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = serve
 
 
-def start_origin():
-    httpd = ThreadingHTTPServer(("127.0.0.1", 18081), Origin)
+def start_origin(handler=Origin):
+    httpd = ThreadingHTTPServer(("127.0.0.1", 18081), handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd
 
@@ -154,7 +154,7 @@ def edge(path, source=1, expected=200, *, method="GET", headers=None, body=None)
 
 
 def wait_for_edge():
-    eventually(lambda: request(18080, "/ready-test", headers={"Host": DOMAIN})[2] == b"from-test-origin")
+    eventually(lambda: request(18080, "/ready-test", headers={"Host": DOMAIN, "User-Agent": "Mozilla/5.0"})[2] == b"from-test-origin")
 
 
 @contextlib.contextmanager

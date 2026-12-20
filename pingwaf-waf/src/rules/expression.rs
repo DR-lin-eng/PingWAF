@@ -38,7 +38,7 @@ mod parser;
 mod tests;
 
 pub(crate) use evaluation::evaluate_with_uploads;
-pub use evaluation::{evaluate, EvalContext};
+pub use evaluation::{evaluate, evaluate_without_body, EvalContext};
 use parser::canonical_net;
 pub use parser::parse_expression;
 

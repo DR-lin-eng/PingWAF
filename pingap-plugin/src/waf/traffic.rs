@@ -257,6 +257,7 @@ pub(super) fn rate_response(
 
 #[derive(Default)]
 pub(super) struct Signals {
+    pub llm_gateway: bool,
     pub key: u64,
     pub has_source: bool,
     pub hits: u32,
@@ -325,7 +326,10 @@ impl Signals {
         scope: Option<&Scope<'_>>,
         bot: Option<&BotPolicy>,
     ) -> Self {
-        let mut s = Self::default();
+        let mut s = Self {
+            llm_gateway: req.llm_route.is_some(),
+            ..Self::default()
+        };
         let methods = bot.map(|b| &b.methods);
         if methods.is_some_and(|m| m.tls_fingerprint)
             && !site.proxy_trust.enabled
@@ -373,10 +377,11 @@ impl Signals {
 }
 
 pub(super) fn is_document(req: &RequestData) -> bool {
-    crate::challenge::is_document(
-        &req.method,
-        req.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-    )
+    req.llm_route.is_none()
+        && crate::challenge::is_document(
+            &req.method,
+            req.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        )
 }
 
 #[cfg(test)]

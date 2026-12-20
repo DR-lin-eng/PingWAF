@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use super::{
-    Error, accepts_encoding, get_bool_conf, get_hash_key, get_str_conf,
+    Error, get_bool_conf, get_hash_key, get_str_conf, get_str_slice_conf,
 };
 use async_trait::async_trait;
 use pingap_config::PluginConf;
+use pingap_core::encoding::offers;
 use pingap_core::{Ctx, Plugin, PluginStep, RequestPluginResult};
 use pingora::proxy::Session;
 use smallvec::SmallVec;
@@ -51,11 +52,19 @@ impl TryFrom<&PluginConf> for AcceptEncoding {
     fn try_from(value: &PluginConf) -> Result<Self> {
         let hash_value = get_hash_key(value);
         let only_one_encoding = get_bool_conf(value, "only_one_encoding");
-        let mut encodings = vec![];
-        for encoding in get_str_conf(value, "encodings").split(",") {
-            let v = encoding.trim();
-            if !v.is_empty() {
-                encodings.push(v.to_string());
+        let configured = get_str_slice_conf(value, "encodings");
+        let values = get_str_conf(value, "encodings");
+        let mut encodings: Vec<String> = Vec::new();
+        for item in configured
+            .iter()
+            .map(String::as_str)
+            .chain(values.split(','))
+        {
+            let coding = item.trim();
+            if !coding.is_empty()
+                && !encodings.iter().any(|s| s.eq_ignore_ascii_case(coding))
+            {
+                encodings.push(coding.to_owned());
             }
         }
 
@@ -113,39 +122,54 @@ impl Plugin for AcceptEncoding {
         }
         let header = session.req_header_mut();
 
-        // Get the Accept-Encoding header from the request
-        let Some(accept_encoding) =
-            header.headers.get(http::header::ACCEPT_ENCODING)
-        else {
+        if !header.headers.contains_key(http::header::ACCEPT_ENCODING) {
             return Ok(RequestPluginResult::Skipped);
-        };
-        let accept_encoding = accept_encoding.to_str().unwrap_or_default();
-
-        let mut new_accept_encodings: SmallVec<[String; 3]> =
-            SmallVec::with_capacity(self.encodings.len());
-
-        // Filter the accepted encodings based on our supported list
-        for encoding in self.encodings.iter() {
-            // If only_one_encoding is true, stop after finding the first match
-            if self.only_one_encoding && !new_accept_encodings.is_empty() {
-                break;
-            }
-            // Add encoding if the client actually listed it (token match, not
-            // a substring: `x-gzip` must not match `gzip`).
-            if accepts_encoding(accept_encoding, encoding) {
-                new_accept_encodings.push(encoding.to_string());
-            }
         }
 
-        // Remove the header if no supported encodings found
-        // Otherwise, set the header to our filtered list
-        if new_accept_encodings.is_empty() {
+        let values: SmallVec<[(&str, u16); 4]> =
+            offers(&header.headers).collect();
+        let weight = |coding: &str| {
+            values
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(coding))
+                .map(|(_, q)| *q)
+                .min()
+        };
+        let wildcard = weight("*");
+        let mut selected: SmallVec<[(&str, u16); 4]> = self
+            .encodings
+            .iter()
+            .filter(|token| !token.eq_ignore_ascii_case("identity"))
+            .filter_map(|token| {
+                Some((token.as_str(), weight(token).or(wildcard)?))
+            })
+            .filter(|(_, q)| *q > 0)
+            .collect();
+        // Keep the administrator's order for ties, including the built-in
+        // Zstd-first list. Never promote a lower quality or a refusal.
+        if let Some(q) = weight("identity").or(wildcard.filter(|q| *q == 0)) {
+            selected.push(("identity", q));
+        }
+        drop(values);
+        selected.sort_by_key(|(_, q)| std::cmp::Reverse(*q));
+        if self.only_one_encoding {
+            selected.truncate(1);
+        }
+        if selected.is_empty() {
             header.remove_header(&http::header::ACCEPT_ENCODING);
         } else {
-            let _ = header.insert_header(
-                http::header::ACCEPT_ENCODING,
-                new_accept_encodings.join(", "),
-            );
+            let mut output = String::new();
+            for (name, q) in selected {
+                if !output.is_empty() {
+                    output.push_str(", ");
+                }
+                output.push_str(name);
+                if q < 1000 {
+                    use std::fmt::Write;
+                    let _ = write!(output, ";q=0.{q:03}");
+                }
+            }
+            header.insert_header(http::header::ACCEPT_ENCODING, output)?;
         }
         Ok(RequestPluginResult::Continue)
     }
@@ -177,6 +201,53 @@ only_one_encoding = true
         .unwrap();
         assert_eq!("zstd,br,gzip", params.encodings.join(","));
         assert_eq!(true, params.only_one_encoding);
+    }
+
+    #[tokio::test]
+    async fn test_accepts_encoding() {
+        let plugin = AcceptEncoding::try_from(
+            &toml::from_str::<PluginConf>(
+                r#"encodings = ["zstd", "br", "gzip"]
+only_one_encoding = true"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for (input, expected) in [
+            ("gzip, br, zstd", Some("zstd")),
+            ("gzip, deflate, br;q=0.9", Some("gzip")),
+            ("BR", Some("br")),
+            ("gzip;q=0,zstd;q=0.8,br;q=0.5", Some("zstd;q=0.800")),
+            ("x-gzip", None),
+            ("gzipx", None),
+            ("br;q=0", None),
+            ("zstd;q=0,*", Some("br")),
+            ("gzip\r\nAccept-Encoding: zstd", Some("zstd")),
+        ] {
+            let raw =
+                format!("GET / HTTP/1.1\r\nAccept-Encoding: {input}\r\n\r\n");
+            let mut session = Session::new_h1(Box::new(
+                Builder::new().read(raw.as_bytes()).build(),
+            ));
+            session.read_request().await.unwrap();
+            plugin
+                .handle_request(
+                    PluginStep::EarlyRequest,
+                    &mut session,
+                    &mut Ctx::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                expected,
+                session
+                    .req_header()
+                    .headers
+                    .get("accept-encoding")
+                    .and_then(|h| h.to_str().ok()),
+                "{input}"
+            );
+        }
     }
 
     #[tokio::test]

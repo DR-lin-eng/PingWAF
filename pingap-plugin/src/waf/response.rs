@@ -122,14 +122,18 @@ impl WafPlugin {
         let status = upstream_response.status.as_u16();
         let upstream_latency_ms =
             ctx.timing.upstream_processing.unwrap_or(0).max(0) as u64;
-        let headers = cap_headers(upstream_response.headers.iter().filter_map(
-            |(name, value)| {
-                value
-                    .to_str()
-                    .ok()
-                    .map(|value| (name.as_str().to_string(), value))
-            },
-        ));
+        let headers = if ctx.state.llm_gateway {
+            Vec::new()
+        } else {
+            cap_headers(upstream_response.headers.iter().filter_map(
+                |(name, value)| {
+                    value
+                        .to_str()
+                        .ok()
+                        .map(|value| (name.as_str().to_string(), value))
+                },
+            ))
+        };
 
         // Body-less responses (204/304, HEAD) never stream: finish them here
         // with the announced content length. Everything else is held until
@@ -145,6 +149,11 @@ impl WafPlugin {
             let Some(mut entry) = PENDING_ACCESS.get_mut(&request_id) else {
                 return Ok(response_outcome);
             };
+            if ctx.state.llm_gateway {
+                // Log-only body staging is disabled for inference. Retain
+                // the byte counter without capturing any prompt bytes.
+                entry.request_body_size = ctx.state.payload_size as u64;
+            }
             let capture_body = !shielded
                 && entry.body_limit > 0
                 && should_capture_response_body(
@@ -219,7 +228,8 @@ impl WafPlugin {
         end_of_stream: bool,
     ) -> pingora::Result<ResponseBodyPluginResult> {
         // Filtering must work even if the bounded access-log table is full.
-        let changed = defense::filter_chunk(ctx, body, end_of_stream)?;
+        let changed = !ctx.state.llm_gateway
+            && defense::filter_chunk(ctx, body, end_of_stream)?;
         let outcome = if changed {
             if end_of_stream {
                 ResponseBodyPluginResult::FullyReplaced

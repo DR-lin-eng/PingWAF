@@ -20,7 +20,9 @@ use crate::models::waf_settings;
 
 mod policy;
 use policy::merge_policy;
-pub(crate) use policy::{read_auto_ban, read_http_defense, read_random_path};
+pub(crate) use policy::{
+    llm_gateway_enabled, read_auto_ban, read_http_defense, read_random_path,
+};
 
 /// Attack categories a site can downgrade to monitor-only. Must stay in sync
 /// with `CategorySet::parse_name` in `pingwaf-waf`.
@@ -99,6 +101,8 @@ pub struct UpdateWafSettingsRequest {
     pub body_stage_timeout_secs: Option<i32>,
     pub auto_ban: Option<WafAutoBan>,
     pub http_defense: Option<HttpDefense>,
+    pub llm_gateway_enabled: Option<bool>,
+    pub llm_gateway_if_updated_at: Option<chrono::DateTime<chrono::Utc>>,
     pub random_path_cc: Option<RandomPathConfig>,
     pub random_path_if_updated_at: Option<chrono::DateTime<chrono::Utc>>,
     pub http_defense_if_updated_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -125,6 +129,8 @@ pub struct WafSettingsResponse {
     pub body_stage_timeout_secs: i32,
     pub auto_ban: WafAutoBan,
     pub http_defense: HttpDefense,
+    pub llm_gateway_enabled: bool,
+    pub llm_gateway_nodes: crate::grpc::cache_status::GatewayNodes,
     pub random_path_cc: RandomPathConfig,
     pub random_path_revision: i64,
     pub http_defense_nodes: crate::grpc::cache_status::DefenseNodes,
@@ -143,6 +149,8 @@ impl From<waf_settings::Model> for WafSettingsResponse {
             auto_ban: read_auto_ban(&row.auto_ban),
             http_defense: read_http_defense(&row.auto_ban).unwrap_or_default(),
             http_defense_nodes: Default::default(),
+            llm_gateway_enabled: llm_gateway_enabled(&row.auto_ban),
+            llm_gateway_nodes: Default::default(),
             waf_enabled: row.waf_enabled,
             mode: row.mode,
             paranoia_level: row.paranoia_level,
@@ -219,7 +227,8 @@ async fn get_waf_settings(
 
     let row = find_or_create(&state, id).await?;
     let mut result = WafSettingsResponse::from(row);
-    result.http_defense_nodes = state.cache_status.defense_nodes(id).await;
+    (result.http_defense_nodes, result.llm_gateway_nodes) =
+        state.cache_status.defense_nodes(id).await;
     Ok(Json(result))
 }
 
@@ -238,9 +247,17 @@ async fn update_waf_settings(
     let row = find_or_create(&state, id).await?;
     let policy_change = payload.http_defense.is_some()
         || payload.auto_ban.is_some()
+        || payload.llm_gateway_enabled.is_some()
         || payload.random_path_cc.is_some();
-    if matches!((payload.http_defense_if_updated_at,payload.random_path_if_updated_at), (Some(a),Some(b)) if a!=b)
-    {
+    let mut revisions = [
+        payload.http_defense_if_updated_at,
+        payload.random_path_if_updated_at,
+        payload.llm_gateway_if_updated_at,
+    ]
+    .into_iter()
+    .flatten();
+    let expected = revisions.next();
+    if revisions.any(|value| Some(value) != expected) {
         return Err(ApiError::Conflict(
             "WAF settings revisions disagree".into(),
         ));
@@ -252,10 +269,7 @@ async fn update_waf_settings(
     }
     // Concurrent partial updates of the shared JSON column must never
     // overwrite one another, even when the old auto-ban editor omits a revision.
-    let revision = payload
-        .http_defense_if_updated_at
-        .or(payload.random_path_if_updated_at)
-        .or_else(|| policy_change.then_some(row.updated_at));
+    let revision = expected.or_else(|| policy_change.then_some(row.updated_at));
     let stored_policy = policy_change.then(|| row.auto_ban.clone());
     let mut active: waf_settings::ActiveModel = row.into();
 
@@ -322,6 +336,9 @@ async fn update_waf_settings(
         if let Some(config) = payload.random_path_cc {
             policy::write_random_path(&mut merged, config);
         }
+        if let Some(enabled) = payload.llm_gateway_enabled {
+            policy::write_llm_gateway(&mut merged, enabled);
+        }
         active.auto_ban = Set(merged);
     }
     // An update whose every field stays unchanged is silently dropped by
@@ -350,7 +367,8 @@ async fn update_waf_settings(
     notify_config_changed(&state, id, Some(&current.email)).await;
 
     let mut result = WafSettingsResponse::from(updated);
-    result.http_defense_nodes = state.cache_status.defense_nodes(id).await;
+    (result.http_defense_nodes, result.llm_gateway_nodes) =
+        state.cache_status.defense_nodes(id).await;
     Ok(Json(result))
 }
 

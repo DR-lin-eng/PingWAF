@@ -1965,7 +1965,11 @@ impl Plugin for RewritePlugin {
                     _ => {},
                 }
             }
-            body_ops.extend(rule.body_operations.iter().cloned());
+            // Keep explicit response headers and status rules. Installing
+            // a body replacer here would withhold every frame until EOF.
+            if !ctx.state.llm_gateway {
+                body_ops.extend(rule.body_operations.iter().cloned());
+            }
         }
 
         if !body_ops.is_empty() {
@@ -2166,6 +2170,32 @@ rules = '[{"id":"h","direction":"response","operations":[{"type":"set_header","n
         assert_eq!("1", resp.headers.get("x-test").unwrap().to_str().unwrap());
         assert!(resp.headers.get("server").is_none());
         assert_eq!(201, resp.status.as_u16());
+    }
+
+    #[tokio::test]
+    async fn gateway_keeps_header_operations_without_installing_a_body_buffer()
+    {
+        let plugin = RewritePlugin::new(&toml::from_str::<PluginConf>(r###"
+category = "rewrite"
+rules = '[{"id":"mixed","direction":"response","operations":[{"type":"set_header","name":"X-Test","value":"ok"},{"type":"set_body","content":"changed"}]}]'
+"###).unwrap()).unwrap();
+        for enabled in [true, false] {
+            let mut s = session("POST", "/v1/responses", "rewrite.test").await;
+            let mut ctx = Ctx::default();
+            ctx.state.llm_gateway = enabled;
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            resp.insert_header("Content-Length", "42").unwrap();
+            plugin
+                .handle_response(&mut s, &mut ctx, &mut resp)
+                .await
+                .unwrap();
+            assert_eq!(resp.headers["x-test"], "ok");
+            assert_eq!(resp.headers.contains_key("content-length"), enabled);
+            assert_eq!(
+                ctx.get_modify_body_handler(PLUGIN_ID).is_none(),
+                enabled
+            );
+        }
     }
 
     fn compile_body_rule(op: RewriteOperation) -> Vec<BodyOperation> {

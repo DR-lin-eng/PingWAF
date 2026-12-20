@@ -192,8 +192,11 @@ pub(super) fn backfill_pending_facts(request_id: &str, request: &RequestData) {
     pending.scheme = request.scheme.clone();
     pending.protocol = request.protocol.clone();
     pending.path = request.path.clone();
-    pending.query = request.query.clone();
     pending.country_code = request.country_code.clone().unwrap_or_default();
+    if request.llm_route.is_some() {
+        return;
+    }
+    pending.query = request.query.clone();
     pending.request_headers = cap_headers(
         request
             .headers
@@ -220,8 +223,11 @@ pub(super) fn backfill_pending_facts_owned(
     pending.scheme = request.scheme;
     pending.protocol = request.protocol;
     pending.path = request.path;
-    pending.query = request.query;
     pending.country_code = request.country_code.unwrap_or_default();
+    if request.llm_route.is_some() {
+        return;
+    }
+    pending.query = request.query;
     pending.request_headers = cap_headers_in_place(request.headers);
 }
 
@@ -633,7 +639,9 @@ pub(crate) fn emit_challenge_access(
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut user_agent = String::new();
     let mut referer = String::new();
-    for (name, value) in req_header.headers.iter() {
+    for (name, value) in
+        req_header.headers.iter().filter(|_| !ctx.state.llm_gateway)
+    {
         let Ok(v) = value.to_str() else {
             continue;
         };
@@ -665,7 +673,11 @@ pub(crate) fn emit_challenge_access(
         protocol: protocol.to_string(),
         host: get_host(req_header).unwrap_or_default(),
         path: req_header.uri.path().to_string(),
-        query: req_header.uri.query().unwrap_or_default().to_string(),
+        query: if ctx.state.llm_gateway {
+            String::new()
+        } else {
+            req_header.uri.query().unwrap_or_default().to_string()
+        },
         user_agent,
         referer,
         tls_version: ctx
@@ -691,7 +703,11 @@ pub(crate) fn emit_challenge_access(
         request_body: None,
         request_body_size: 0,
         request_body_truncated: false,
-        body_limit: log_body_limit(),
+        body_limit: if ctx.state.llm_gateway {
+            0
+        } else {
+            log_body_limit()
+        },
         body_charge: BodyCharge::new(&PENDING_BODIES),
         response: None,
         waf_triggered: false,

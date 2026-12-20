@@ -88,6 +88,12 @@ pub(super) fn with_server_timing(
         cache_timing_desc(session),
         ctx.timing.created_at.elapsed().as_millis() as u64,
     );
+    if ctx.state.llm_gateway && response.body.is_empty() {
+        response = gateway::api_error(
+            response,
+            ctx.state.request_id.as_deref().unwrap_or_default(),
+        );
+    }
     insert_server_timing(&mut response, &value);
     response
 }

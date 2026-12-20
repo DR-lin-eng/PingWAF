@@ -118,6 +118,7 @@ async fn bot_detectors_are_independent_and_respect_clearance() {
         BotDecision::Pass
     ));
     let burst = Signals {
+        llm_gateway: true,
         hits: 80,
         repeats: 80,
         ..Default::default()

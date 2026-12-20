@@ -730,40 +730,40 @@ Typical use: a pool of origins behind one address that route by
 `Host` (virtual hosts, multi-tenant origins) — set `upstream_host` to the
 name the origin expects instead of asking every client to send it.
 
-## Origin gzip (`upstream_accept_encoding`)
+## Origin compression (`upstream_accept_encoding`)
 
-By default the proxy injects `Accept-Encoding: gzip` into requests it sends
-to origins when the **client sent no `Accept-Encoding`**. The switch is the
-`[basic] upstream_accept_encoding` key of the generated proxy configuration
-(default `gzip`; set it to `""` to disable the injection, and no other value
-is accepted — validation rejects anything but `gzip` and the empty string).
+For ordinary requests without an encoding preference, PingWAF offers
+`Accept-Encoding: zstd, gzip;q=0.8` to the origin. The `[basic]` option
+`upstream_accept_encoding` controls this behavior.
 
-The injection is skipped when the client explicitly said `identity`, and for
-messages that cannot carry an encoded body: `HEAD`, requests with a `Range`
-header, and `Upgrade`/`CONNECT` exchanges (the WebSocket key header covers
-the HTTP/2 handshake).
+| Value | Offer to the origin |
+| --- | --- |
+| Unset | Prefer Zstd and accept gzip as fallback |
+| `"zstd"` | Zstd only |
+| `"gzip"` | Preserve the previous gzip-only offer |
+| `""` | Disable injection |
 
-What happens to a compressed origin response depends on the client:
+Explicit client offers pass through unless a configured plugin adjusts them.
+HEAD, CONNECT, protocol upgrades, ranges, requests marked `no-transform`
+and requests that advertise SSE or NDJSON skip injection. [LLM gateway
+mode](user-guide.md#llm-gateway-mode) requests identity where allowed and
+negotiates its own downstream stream.
 
-- **The client supports gzip** — the origin's compressed response is passed
-  through untouched.
-- **The client cannot decode gzip** — the proxy decompresses the body and
-  serves the plaintext: `Content-Encoding` and `Content-Length` are removed,
-  the response becomes chunked, a strong `ETag` is weakened,
-  `Content-MD5`/`Digest` are dropped and `Vary` gains `Accept-Encoding`.
-- Decompression is capped at **8 MiB** of plaintext (compression-bomb
-  protection). Over the cap, or on a decompression failure, the original
-  compressed bytes are passed through as-is and a warning is logged.
-- Decompressed responses carry `Vary: Accept-Encoding`; a cache whose
-  `vary_headers` allowlist omits `accept-encoding` will treat them as
-  uncacheable.
+When the proxy requested compression for a client receiving plaintext, it
+decodes before running response plugins. Zstd decoding is incremental.
+Gzip fallback uses a bounded buffer. Each representation has an 8 MiB
+limit on both input and decoded bytes. The Zstd history window is capped at
+8 MiB in accordance with [RFC 9659](https://www.rfc-editor.org/rfc/rfc9659.html#section-3).
+An unsupported or oversized injected coding can produce a 502 before the
+response starts. A corrupt or truncated stream, or a limit exceeded after
+headers, terminates the response. The proxy never substitutes compressed
+bytes under a plaintext header.
 
-Two interactions worth knowing:
-
-- The decompression runs **before** body-rewriting plugins, so a `sub_filter`
-  in the chain sees plaintext and behaves as if the origin never compressed.
-- The `compression` plugin does not compress a second time: it only triggers
-  for clients that advertise the encoding.
+The proxy removes stale length and digest fields, weakens strong ETags
+and preserves other `Vary` dimensions while adding `Accept-Encoding`.
+HTTP/1.1 uses chunked transfer for transformed bodies, while HTTP/2 uses
+its own framing. Cache rules that exclude `accept-encoding` from a Vary
+allowlist skip storage of those variants.
 
 ## Release & Build Constraints
 

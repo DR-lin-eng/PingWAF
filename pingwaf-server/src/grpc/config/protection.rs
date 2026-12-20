@@ -194,6 +194,9 @@ pub(super) fn waf_config_to_proto(
     let enabled = waf_enabled;
 
     WafConfig {
+        llm_gateway_enabled: settings.is_some_and(|row| {
+            crate::api::waf_settings::llm_gateway_enabled(&row.auto_ban)
+        }),
         random_path_cc: settings.and_then(|row| {
             crate::api::waf_settings::read_random_path(&row.auto_ban)
         }),

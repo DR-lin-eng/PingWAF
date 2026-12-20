@@ -33,7 +33,7 @@ Equivalent HCL and KDL forms are supported — see
 
 ## Lifecycle steps
 
-Pingap maps the pingora callbacks in `pingap-proxy/src/server.rs` onto five
+Pingap maps the pingora callbacks in `pingap-proxy/src/server/hooks.rs` onto five
 `PluginStep` values. A plugin instance runs at **exactly one** request step:
 
 | Step | When it runs | Typical use |

@@ -18,6 +18,28 @@ Knowing this order is how you predict what a rule will do and debug why a
 request was allowed, blocked or challenged. The same stages are shown in the
 dashboard under **Request lifecycle** (`/lifecycle`).
 
+## Model API streaming
+
+[LLM gateway mode](user-guide.md#llm-gateway-mode) matches the original
+request method and path before rewrites. Access, rate, URI and header checks
+finish before forwarding. The edge skips both request staging tables and
+counts body bytes as they pass. When the client explicitly advertises
+Zstd, the [stream encoder](../pingap-proxy/src/server/gateway/stream.rs)
+flushes each response chunk, even for SSE, NDJSON and error streams.
+Other clients keep the original representation. The gateway skips caching,
+body inspection and substitution in both cases.
+
+Run the streaming checks against a Linux build with Docker. The HTTP/2
+suite uses a separate client stream to confirm the origin received the
+request prefix before the client sent the rest. It releases the final
+response frame only after an independent Node decoder has produced the
+complete first event. This suite exercises both HTTP/1.1 and HTTP/2.
+
+```sh
+PINGWAF_BIN=target/release/pingwaf PINGWAF_SMOKE_SUITE=llm bash scripts/cc-smoke/run.sh
+PINGWAF_BIN=target/release/pingwaf PINGWAF_SMOKE_SUITE=llm-h2 bash scripts/cc-smoke/run.sh
+```
+
 ## Pipeline at a glance
 
 ```

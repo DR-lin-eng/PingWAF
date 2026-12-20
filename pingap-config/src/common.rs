@@ -1645,11 +1645,9 @@ pub struct BasicConf {
     /// unaffected (2026-10-18 audit: locations with no cap accept bodies of
     /// any size).
     pub client_max_body_size: Option<ByteSize>,
-    /// `Accept-Encoding` the proxy adds to the requests that carry none, so the
-    /// origin compresses what it sends back even when the client forgot to ask
-    /// for it. Only `gzip` (the default) and the empty string (off) are valid;
-    /// the proxy undoes the encoding before the response reaches a client that
-    /// cannot decode it.
+    /// Origin offer for a request without client preferences. Unset
+    /// prefers Zstd with gzip fallback. Explicit zstd or gzip selects
+    /// just that codec, and the empty string disables injection.
     pub upstream_accept_encoding: Option<String>,
     /// Error page template
     pub error_template: Option<String>,
@@ -1806,16 +1804,17 @@ impl Validate for BasicConf {
             self.upstream_connect_offload_threadpools,
             self.upstream_connect_offload_thread_per_pool,
         )?;
-        // Only the one encoding the proxy can undo may be injected: anything
+        // Only encodings the proxy can undo may be injected: anything
         // else would be handed to a client that never asked for it and cannot
         // decode it. The empty string is the off switch.
         if let Some(value) = &self.upstream_accept_encoding
             && !value.is_empty()
             && !value.eq_ignore_ascii_case("gzip")
+            && !value.eq_ignore_ascii_case("zstd")
         {
             return Err(Error::Invalid {
                 message: format!(
-                    "upstream accept encoding only supports gzip or an empty value, got: {value}"
+                    "upstream accept encoding only supports zstd, gzip or an empty value, got: {value}"
                 ),
             });
         }
@@ -3446,7 +3445,7 @@ upstream_connect_offload_thread_per_pool = 8
     }
 
     /// The proxy can only undo the one encoding it injects, so the config
-    /// accepts `gzip` and the empty (off) value and nothing else.
+    /// accepts Zstd, gzip and the empty (off) value.
     #[test]
     fn test_basic_upstream_accept_encoding() {
         // Unset keeps the documented default.
@@ -3454,7 +3453,7 @@ upstream_connect_offload_thread_per_pool = 8
         assert_eq!(None, conf.upstream_accept_encoding);
         assert_eq!(true, conf.validate().is_ok());
 
-        for value in ["", "gzip", "GZIP"] {
+        for value in ["", "gzip", "GZIP", "zstd", "ZSTD"] {
             let conf = BasicConf {
                 upstream_accept_encoding: Some(value.to_string()),
                 ..Default::default()
@@ -3462,7 +3461,7 @@ upstream_connect_offload_thread_per_pool = 8
             assert_eq!(true, conf.validate().is_ok(), "{value} must validate");
         }
 
-        for value in ["br", "zstd", "gzip, br", "deflate"] {
+        for value in ["br", "zstdx", "gzip, br", "deflate"] {
             let conf = BasicConf {
                 upstream_accept_encoding: Some(value.to_string()),
                 ..Default::default()
