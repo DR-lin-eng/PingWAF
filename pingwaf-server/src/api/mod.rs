@@ -343,7 +343,9 @@ pub fn build_router(state: AppState) -> Router {
              form-action 'self'",
         ),
     ))
-    .layer(CompressionLayer::new())
+    // For equal client weights tower-http prefers Zstd, then Brotli and
+    // gzip. Its default predicate excludes event-stream responses.
+    .layer(CompressionLayer::new().zstd(true).br(true).gzip(true))
     .layer(TraceLayer::new_for_http().make_span_with(
         |request: &axum::http::Request<_>| {
             tracing::info_span!(

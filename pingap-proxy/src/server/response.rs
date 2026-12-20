@@ -51,7 +51,11 @@ impl Server {
         // override the listener's configured identity policy.
         apply_server_header(upstream_response, &self.server_header);
         if ctx.state.llm_gateway {
-            gateway::prepare_response(upstream_response)?;
+            gateway::prepare_response(
+                ctx,
+                session.req_header().version,
+                upstream_response,
+            )?;
         }
 
         // add server-timing response header. Plugins (the WAF) may have
@@ -81,8 +85,6 @@ impl Server {
     ) -> pingora::Result<()> {
         debug!(target: LOG_TARGET, "--> upstream response filter");
         defer!(debug!(target: LOG_TARGET, "<-- upstream response filter"););
-        // Ahead of the plugins: whatever they do with the response, the gzip
-        // fallback decides first whether this body reaches the client encoded.
         // The connection hook stores a negative start offset. Finish it
         // before plugins sample origin health. Interim 1xx responses must
         // not consume the timer intended for the final response.
@@ -96,7 +98,11 @@ impl Server {
             .map(|elapsed| elapsed.max(0));
         }
         if !ctx.state.llm_gateway {
-            self.apply_upstream_gzip_fallback(ctx, upstream_response);
+            self.prepare_origin_encoding(
+                ctx,
+                upstream_response,
+                session.req_header().version,
+            )?;
         }
         self.handle_upstream_response_plugin(session, ctx, upstream_response)?;
         #[cfg(feature = "tracing")]
@@ -136,7 +142,7 @@ impl Server {
         defer!(debug!(target: LOG_TARGET, "<-- upstream response body filter"););
 
         // Ahead of the plugins: they have to see the plaintext this produces.
-        self.handle_upstream_gzip_decode(session, ctx, body, end_of_stream)?;
+        self.decode_origin_chunk(session, ctx, body, end_of_stream)?;
 
         self.handle_upstream_response_body_plugin(
             session,

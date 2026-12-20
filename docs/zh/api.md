@@ -642,7 +642,7 @@ curl -k -H "Authorization: Bearer $TOKEN" \
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `response_compression_enabled` | bool | 是否在边缘压缩该站点的响应；默认 `false`。与缓存规则无关，缓存命中时同样生效。`no-transform`、`206`/`Content-Range` 与 `text/event-stream` 不压缩。 |
+| `response_compression_enabled` | bool | 普通响应压缩开关，默认 `false`。缓存命中也适用，同等权重时优先使用 Zstd、其次为 Brotli 和 gzip。LLM 网关模式独立协商流式 Zstd。 |
 
 其余字段（`max_file_size_mb`、`type_limits`、`cache_type_policy`、`image_optimization`）与英文 API 参考一致。
 

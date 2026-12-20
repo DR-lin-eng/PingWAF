@@ -4,7 +4,14 @@
 use http::header::{
     ACCEPT_ENCODING, CACHE_CONTROL, SEC_WEBSOCKET_KEY, UPGRADE,
 };
+use pingap_core::Ctx;
+use pingap_core::encoding::{
+    Preferences, no_transform, transform_headers, vary_accept_encoding,
+};
 use pingora::http::{RequestHeader, ResponseHeader};
+
+mod stream;
+pub(super) use stream::encode_chunk;
 
 /// Request identity coding when permitted. Some origins hold gzip output
 /// until the next compression window. The proxy's fallback gzip decoder also
@@ -14,52 +21,64 @@ pub(super) fn prepare_request(
 ) -> pingora::Result<()> {
     if !request.headers.contains_key(UPGRADE)
         && !request.headers.contains_key(SEC_WEBSOCKET_KEY)
-        && accepts_identity(&request.headers)
+        && Preferences::from_headers(&request.headers).allows_identity()
     {
         request.insert_header(ACCEPT_ENCODING, "identity")?;
     }
     Ok(())
 }
 
-fn accepts_identity(headers: &http::HeaderMap) -> bool {
-    let mut wildcard = true;
-    let mut identity = None;
-    for header in headers.get_all(ACCEPT_ENCODING) {
-        let Ok(value) = header.to_str() else {
-            return false;
-        };
-        for item in value.split(',') {
-            let mut parts = item.split(';');
-            let coding = parts.next().unwrap_or_default().trim();
-            if coding != "*" && !coding.eq_ignore_ascii_case("identity") {
-                continue;
-            }
-            let allowed = parts.all(|param| {
-                param.split_once('=').is_some_and(|(key, value)| {
-                    key.trim().eq_ignore_ascii_case("q")
-                        && value
-                            .trim()
-                            .parse::<f32>()
-                            .is_ok_and(|q| q > 0.0 && q <= 1.0)
-                })
-            });
-            if coding == "*" {
-                wildcard &= allowed;
-            } else {
-                identity = Some(identity.unwrap_or(true) && allowed);
-            }
-        }
-    }
-    identity.unwrap_or(wildcard)
-}
-
+/// An upstream may already be compressed. Preserve that representation,
+/// partial responses and upgrades. The encoder is independent of the
+/// ordinary site compressor, which can hold small events until EOF.
 pub(super) fn prepare_response(
+    ctx: &mut Ctx,
+    version: http::Version,
     response: &mut ResponseHeader,
 ) -> pingora::Result<()> {
-    if !response.status.is_informational() {
-        response.insert_header(CACHE_CONTROL, "no-store, no-transform")?;
-        response.insert_header("x-accel-buffering", "no")?;
+    use http::header::{
+        CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    };
+    if response.status.is_informational() {
+        return Ok(());
     }
+
+    let eligible = !matches!(response.status.as_u16(), 204..=206 | 304)
+        && !response.headers.contains_key(CONTENT_ENCODING)
+        && !response.headers.contains_key(CONTENT_RANGE)
+        && !response
+            .headers
+            .get(CONTENT_LENGTH)
+            .is_some_and(|v| v == "0")
+        && !no_transform(&response.headers)
+        && response
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|mime| {
+                let mime = mime.trim().to_ascii_lowercase();
+                mime.starts_with("text/")
+                    || mime.ends_with("+json")
+                    || matches!(
+                        mime.as_str(),
+                        "application/json"
+                            | "application/json-seq"
+                            | "application/x-ndjson"
+                            | "application/ndjson"
+                            | "application/jsonl"
+                    )
+            });
+    if eligible && ctx.state.llm_zstd {
+        stream::install(ctx)?;
+        transform_headers(response, version)?;
+        response.insert_header(CONTENT_ENCODING, "zstd")?;
+    } else if eligible {
+        vary_accept_encoding(response)?;
+    }
+    // Set no-transform after evaluating the origin's actual directives.
+    response.insert_header(CACHE_CONTROL, "no-store, no-transform")?;
+    response.insert_header("x-accel-buffering", "no")?;
     Ok(())
 }
 
@@ -87,7 +106,12 @@ mod tests {
         prepare_request(&mut req).unwrap();
         assert!(!req.headers.contains_key(ACCEPT_ENCODING));
         let mut response = ResponseHeader::build(101, None).unwrap();
-        prepare_response(&mut response).unwrap();
+        prepare_response(
+            &mut Ctx::default(),
+            http::Version::HTTP_11,
+            &mut response,
+        )
+        .unwrap();
         assert!(!response.headers.contains_key("x-accel-buffering"));
     }
 
@@ -96,7 +120,12 @@ mod tests {
         let mut response = ResponseHeader::build(500, None).unwrap();
         response.insert_header("x-accel-buffering", "yes").unwrap();
         response.insert_header(CACHE_CONTROL, "public").unwrap();
-        prepare_response(&mut response).unwrap();
+        prepare_response(
+            &mut Ctx::default(),
+            http::Version::HTTP_11,
+            &mut response,
+        )
+        .unwrap();
         assert_eq!(response.headers["x-accel-buffering"], "no");
         assert_eq!(response.headers[CACHE_CONTROL], "no-store, no-transform");
     }

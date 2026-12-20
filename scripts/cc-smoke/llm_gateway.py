@@ -240,6 +240,19 @@ def limits(c):
     print("OK Basic auth and challenge header, per-client CC, emergency JSON vs. HTML, deployment request size cap")
 
 
+def check_gateway_coding():
+    # Model clients opt in directly, without enabling ordinary site compression.
+    status, headers, data = send(extra={"Accept-Encoding": "gzip, br, zstd"})
+    assert status == 200 and headers.get("Content-Encoding") == "zstd"
+    assert data.startswith(bytes.fromhex("28b52ffd"))
+    assert "accept-encoding" in headers["Vary"].lower()
+    assert ModelOrigin.seen[CHAT][1].get("Accept-Encoding") == "identity"
+    for offer in ["gzip", "identity", "zstd;q=0", "identity, zstd;q=0.5", "*"]:
+        headers, _ = expect(200, extra={"Accept-Encoding": offer})
+        assert headers.get("Content-Encoding") is None
+    print("OK explicit gateway Zstd negotiation with ordinary compression off and identity upstream")
+
+
 def verify(c):
     assert not settings(c)["llm_gateway_enabled"]
     permissions(c)
@@ -250,6 +263,7 @@ def verify(c):
                                    name="X-Reject", operator="present", value="")]))))
     eventually(lambda: send()[0] == 403)
     toggle(c, True)
+    check_gateway_coding()
     routes(c)
     transfer(c)
     audit(c)
@@ -268,20 +282,26 @@ if __name__ == "__main__":
     try:
         if upgrade:
             with server("baseline", first=True) as client:
-                assert "llm_gateway_enabled" not in settings(client)
+                baseline_knows_gateway = "llm_gateway_enabled" in settings(client)
+                assert not settings(client).get("llm_gateway_enabled", False)
         with server("candidate", first=not upgrade) as client:
             verify(client)
         if upgrade:
             with server("baseline") as client:
-                assert "llm_gateway_enabled" not in settings(client)
+                assert ("llm_gateway_enabled" in settings(client)) == baseline_knows_gateway
                 client.update(SETTINGS, dict(auto_ban=AUTO))
-                eventually(lambda: send()[0] == 403)
+                if baseline_knows_gateway:
+                    assert settings(client)["llm_gateway_enabled"]
+                    eventually(lambda: send()[0] == 200)
+                else:
+                    eventually(lambda: send()[0] == 403)
             with server("candidate") as client:
                 assert settings(client)["llm_gateway_enabled"]
                 # On restart the old edge cache can serve until the first
                 # full configuration sync. Check the actual node heartbeat.
                 eventually(lambda: settings(client)["llm_gateway_nodes"]["enabled"] == 1)
                 expect(200)
+                check_gateway_coding()
                 toggle(client, False)
                 assert send()[0] == 403
                 print("OK baseline, upgrade, rollback with legacy write, re-apply on the same database")

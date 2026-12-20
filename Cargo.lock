@@ -1483,9 +1483,12 @@ version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cae36683101b2899f48bd31f8db9839437356188e3b1ff23096e73dab09ba8fe"
 dependencies = [
+ "brotli 9.1.5",
  "compression-core",
  "flate2",
  "memchr",
+ "zstd",
+ "zstd-safe",
 ]
 
 [[package]]
@@ -5434,6 +5437,7 @@ dependencies = [
  "tokio",
  "tokio-test",
  "tracing",
+ "zstd",
 ]
 
 [[package]]
@@ -5889,6 +5893,7 @@ dependencies = [
  "uuid",
  "vergen",
  "vergen-git2",
+ "zstd",
 ]
 
 [[package]]
@@ -6095,6 +6100,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "zentinel-modsec",
+ "zstd",
 ]
 
 [[package]]

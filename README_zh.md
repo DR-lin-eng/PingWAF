@@ -70,7 +70,7 @@
 
 ### 🤖 CC 与 Bot 防护
 - **[随机路径 CC 防护](docs/zh/user-guide.md#随机路径-cc-防护)** 在缓存查找后合并统计分散到不同来源和路径的访问。即使未知路径统一返回 200，也可限制新路径回源，并为常用页面和正常动态路由保留服务能力。
-- **[LLM 网关模式](docs/zh/user-guide.md#llm-网关模式)** 按站点启用，识别 OpenAI、Claude、Gemini、Ollama 等接口。请求和响应正文均不审查或整段暂存。保留认证、封禁、请求大小限制和限流，支持 SSE 与 NDJSON 流式输出。
+- **[LLM 网关模式](docs/zh/user-guide.md#llm-网关模式)** 按站点启用，识别 OpenAI、Claude、Gemini、Ollama 等接口。请求和响应正文均不审查或整段暂存。保留认证、封禁、请求大小限制和限流，支持 SSE 与 NDJSON 流式输出。客户端明确支持 Zstd 时优先压缩并逐块刷新。
 - **[HTTP 防护](docs/zh/user-guide.md#http-防护)** 支持连续攻击与质询失败封禁、HTTP 方法和请求头过滤、按不同 404 路径识别目录扫描，并隐藏 SQL、PHP 等敏感报错。
 - **CC 防护 / 5 秒盾**——JavaScript 挑战、PoW（工作量证明）与交互式挑战，配合 HMAC 签名 clearance cookie。
 - **自适应 CC** 按站点和 URL 学习健康流量，结合来源分布、路径扫描、认证拒绝、慢请求、源站 429/5xx 与积压逐级处置。

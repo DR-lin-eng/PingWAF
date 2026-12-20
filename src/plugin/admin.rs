@@ -21,8 +21,6 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use bytes::{BufMut, BytesMut};
 use ctor::ctor;
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use hex::ToHex;
 use hex::encode;
 use http::Method;
@@ -39,6 +37,7 @@ use pingap_config::{
     CATEGORY_LOCATION, CATEGORY_PLUGIN, CATEGORY_SERVER, CATEGORY_UPSTREAM,
     PingapConfig,
 };
+use pingap_core::encoding::{Coding, Preferences, no_transform};
 use pingap_core::{
     Ctx, HttpResponse, Plugin, PluginStep, RequestPluginResult, TtlLruLimit,
 };
@@ -56,7 +55,6 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::Write;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -75,48 +73,17 @@ struct AdminAsset;
 /// A file of the embedded admin bundle, with the `max-age` to advertise.
 pub struct EmbeddedStaticFile(pub Option<EmbeddedFile>, pub Duration);
 
-/// Below this size the gzip frame costs more than it saves.
-const GZIP_MIN_BYTES: usize = 1024;
+/// Keep tiny assets plain. The dashboard and the proxy user interface
+/// share the same client preference order.
+const COMPRESS_MIN_BYTES: usize = 1024;
 
-/// `true` when the request's `Accept-Encoding` lets the caller decode gzip.
-///
-/// Not an optimisation knob: `Content-Encoding: gzip` on a body the client
-/// never asked for is undecodable, so the header decides whether the asset may
-/// be compressed at all. The token rules (comma/`;` boundaries, `x-gzip` is a
-/// different coding, an explicit `q=0` refuses) are the ones
-/// `pingap_plugin::accepts_encoding` applies for the `compression` and
-/// `accept_encoding` plugins; that helper is crate-private, so the rule is
-/// restated here rather than exposing a pingap-plugin internal for one caller.
-fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
-    let Some(value) = accept_encoding else {
-        return false;
-    };
-    value.split(',').any(|part| {
-        let mut segments = part.split(';');
-        let name = segments.next().unwrap_or_default().trim();
-        if !name.eq_ignore_ascii_case("gzip") {
-            return false;
-        }
-        // Acceptable unless the token is explicitly weighted q=0.
-        !segments.any(|seg| {
-            let seg = seg.trim();
-            seg.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("q="))
-                && seg[2..].trim().parse::<f32>().is_ok_and(|q| q <= 0.0)
-        })
-    })
+fn asset_coding(headers: &http::HeaderMap) -> Option<Coding> {
+    if no_transform(headers) || headers.contains_key(header::RANGE) {
+        return None;
+    }
+    Preferences::from_headers(headers).select(|_| true)
 }
 
-/// gzip-encodes `data`, or `None` when it cannot — a half-written body is
-/// worse than an uncompressed one.
-fn gzip_bytes(data: &[u8]) -> Option<Vec<u8>> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
-    encoder.write_all(data).ok()?;
-    encoder.finish().ok()
-}
-
-/// Renders one asset of the bundle for a caller that may or may not accept
-/// gzip.
-///
 /// `Vary: Accept-Encoding` is set whenever the body depends on that header, so
 /// a shared cache keeps the compressed and the plain variant apart.
 fn static_asset_response(
@@ -124,7 +91,7 @@ fn static_asset_response(
     mime_type: &str,
     sha256_hash: [u8; 32],
     max_age: Duration,
-    gzip: bool,
+    coding: Option<Coding>,
 ) -> HttpResponse {
     // generate content hash
     let hash = &encode(sha256_hash)[0..8];
@@ -141,23 +108,29 @@ fn static_asset_response(
     if let Ok(value) = HeaderValue::from_str(mime_type) {
         headers.push((header::CONTENT_TYPE, value));
     }
-    if let Ok(value) = HeaderValue::from_str(&entity_tag) {
-        headers.push((header::ETAG, value));
-    }
-
-    let mut body = Bytes::copy_from_slice(data);
-    if data.len() > GZIP_MIN_BYTES {
-        // Only the size-gated branch varies by `Accept-Encoding`.
+    let mut body = None;
+    if data.len() > COMPRESS_MIN_BYTES {
         headers
             .push((header::VARY, HeaderValue::from_static("Accept-Encoding")));
-        if gzip && let Some(compressed) = gzip_bytes(data) {
+        if let Some(coding) = coding
+            && let Some(compressed) = pingap_plugin::encode_asset(data, coding)
+        {
             headers.push((
                 header::CONTENT_ENCODING,
-                HeaderValue::from_static("gzip"),
+                HeaderValue::from_static(coding.as_str()),
             ));
-            body = Bytes::from(compressed);
+            body = Some(compressed);
         }
     }
+    let tag = if body.is_some() {
+        format!("W/{entity_tag}")
+    } else {
+        entity_tag
+    };
+    if let Ok(value) = HeaderValue::from_str(&tag) {
+        headers.push((header::ETAG, value));
+    }
+    let body = body.unwrap_or_else(|| Bytes::copy_from_slice(data));
 
     HttpResponse {
         status: StatusCode::OK,
@@ -169,8 +142,8 @@ fn static_asset_response(
 }
 
 impl EmbeddedStaticFile {
-    /// Renders the asset, compressing only when the caller advertised gzip.
-    fn into_response(self, gzip: bool) -> HttpResponse {
+    /// Negotiate the representation before rendering the asset.
+    fn into_response(self, coding: Option<Coding>) -> HttpResponse {
         let Some(file) = self.0 else {
             return HttpResponse::not_found("Not Found");
         };
@@ -179,7 +152,7 @@ impl EmbeddedStaticFile {
             file.metadata.mimetype(),
             file.metadata.sha256_hash(),
             self.1,
-            gzip,
+            coding,
         )
     }
 }
@@ -936,15 +909,12 @@ async fn route_admin_request(
         }
         // The bundle is compressed only for a client that said it can decode
         // it; anybody else gets the plain bytes.
-        let gzip = accepts_gzip(pingap_core::get_req_header_value(
-            session.req_header(),
-            "Accept-Encoding",
-        ));
+        let coding = asset_coding(&session.req_header().headers);
         EmbeddedStaticFile(
             AdminAsset::get(file),
             Duration::from_secs(365 * 24 * 3600),
         )
-        .into_response(gzip)
+        .into_response(coding)
     };
     Ok(resp)
 }
@@ -984,8 +954,8 @@ fn init() {
 #[cfg(test)]
 mod tests {
     use super::{
-        AdminAsset, AdminServe, EmbeddedStaticFile, GZIP_MIN_BYTES,
-        accepts_gzip, handle_request_admin, static_asset_response,
+        AdminAsset, AdminServe, COMPRESS_MIN_BYTES, Coding, EmbeddedStaticFile,
+        asset_coding, handle_request_admin, static_asset_response,
     };
     use crate::config_manager::try_init_config_manager;
     use flate2::read::GzDecoder;
@@ -1062,7 +1032,7 @@ mod tests {
         };
         let resp: HttpResponse =
             EmbeddedStaticFile(Some(file), Duration::from_secs(60))
-                .into_response(false);
+                .into_response(None);
         assert_eq!(true, !resp.body.is_empty());
         assert_eq!(200, resp.status.as_u16());
         assert_eq!(0, resp.max_age.unwrap_or_default());
@@ -1073,27 +1043,45 @@ mod tests {
 
         let resp: HttpResponse =
             EmbeddedStaticFile(None, Duration::from_secs(60))
-                .into_response(false);
+                .into_response(None);
         assert_eq!(404, resp.status.as_u16())
     }
 
-    /// The decision has to come from the request header, so every shape a
-    /// client can send is pinned here.
+    fn coding(value: &str) -> Option<Coding> {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, value.parse().unwrap());
+        asset_coding(&headers)
+    }
+
     #[test]
     fn test_accepts_gzip_header() {
-        assert_eq!(false, accepts_gzip(None));
-        assert_eq!(false, accepts_gzip(Some("")));
-        assert_eq!(true, accepts_gzip(Some("gzip")));
-        assert_eq!(true, accepts_gzip(Some("GZIP")));
-        assert_eq!(true, accepts_gzip(Some("deflate, gzip;q=0.5")));
-        assert_eq!(true, accepts_gzip(Some("br;q=1.0,gzip;q=0.8")));
-        // `x-gzip` / `gzipx` are different codings.
-        assert_eq!(false, accepts_gzip(Some("x-gzip")));
-        assert_eq!(false, accepts_gzip(Some("gzipx")));
-        assert_eq!(false, accepts_gzip(Some("br, zstd")));
-        // An explicit q=0 refuses it.
-        assert_eq!(false, accepts_gzip(Some("gzip;q=0")));
-        assert_eq!(false, accepts_gzip(Some("gzip;q=0, br")));
+        assert_eq!(None, asset_coding(&http::HeaderMap::new()));
+        for header in ["", "x-gzip", "gzipx", "gzip;q=0"] {
+            assert_eq!(None, coding(header));
+        }
+        for header in ["gzip", "GZIP", "deflate, gzip;q=0.5"] {
+            assert_eq!(Some(Coding::Gzip), coding(header));
+        }
+        assert_eq!(Some(Coding::Brotli), coding("br;q=1.0,gzip;q=0.8"));
+        assert_eq!(Some(Coding::Brotli), coding("zstd;q=0, gzip, br"));
+        assert_eq!(Some(Coding::Zstd), coding("gzip, br, zstd"));
+    }
+
+    #[test]
+    fn admin_assets_prefer_zstd_and_round_trip() {
+        let payload = asset_payload();
+        let response = static_asset_response(
+            &payload,
+            "text/html",
+            [7; 32],
+            Duration::ZERO,
+            coding("gzip, br, zstd"),
+        );
+        assert_eq!("zstd", header_value(&response, &header::CONTENT_ENCODING));
+        assert_eq!("Accept-Encoding", header_value(&response, &header::VARY));
+        assert!(header_value(&response, &header::ETAG).starts_with("W/"));
+        let plain = zstd::stream::decode_all(response.body.as_ref()).unwrap();
+        assert_eq!(payload, plain);
     }
 
     /// A 4 KiB asset over both branches of the `Accept-Encoding` decision.
@@ -1124,13 +1112,13 @@ mod tests {
     #[test]
     fn test_static_asset_is_not_compressed_without_accept_encoding() {
         let payload = asset_payload();
-        assert_eq!(true, payload.len() > GZIP_MIN_BYTES);
+        assert_eq!(true, payload.len() > COMPRESS_MIN_BYTES);
         let resp = static_asset_response(
             &payload,
             "text/html",
             [7u8; 32],
             Duration::from_secs(60),
-            accepts_gzip(None),
+            None,
         );
         assert_eq!("", header_value(&resp, &header::CONTENT_ENCODING));
         assert_eq!(payload.len(), resp.body.len());
@@ -1150,7 +1138,7 @@ mod tests {
             "text/html",
             [7u8; 32],
             Duration::from_secs(60),
-            accepts_gzip(Some("deflate, gzip")),
+            coding("deflate, gzip"),
         );
         assert_eq!("gzip", header_value(&resp, &header::CONTENT_ENCODING));
         assert_eq!("Accept-Encoding", header_value(&resp, &header::VARY));

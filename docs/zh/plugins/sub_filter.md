@@ -66,7 +66,7 @@ plugins = ["rewriteLinks"]
 
 ### 代理层解压在先
 
-代理可能在插件链运行**之前**就已解压上游的 gzip 响应：它会替未发送 `Accept-Encoding` 的客户端注入 `Accept-Encoding: gzip`（`[basic] upstream_accept_encoding`，默认开启），并为这些客户端撤销该编码。此时 `sub_filter` 看到的已是明文，与响应头是否仍写着 gzip 无关——代理的已解压标记会让插件走明文分支，正文不会被二次解压。
+客户端未提供编码偏好时，代理默认向源站优先请求 Zstd，并兼容 gzip。代理在插件链运行前撤销自行协商的编码，`sub_filter` 直接处理明文，避免重复解压。
 
 ## 使用说明
 

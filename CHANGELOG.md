@@ -12,6 +12,7 @@ verbatim for reference and attribution, and is not maintained here.
 
 ### Added
 
+- Prefer Zstd for equally weighted HTTP encodings at the edge and console. The model gateway uses a dedicated per-chunk encoder for clients that explicitly accept Zstd. Ordinary request inspection and origin decoding support bounded Zstd frames. Brotli fallback now finalizes its stream.
 - Split startup, rule conversion, live reload and the Pingora request lifecycle into focused modules. The full binary and the standalone agent share the same proxy configuration builder.
 - Per-site LLM gateway mode identifies model endpoints, streams both directions without inspecting or storing bodies, and preserves URL, header and admission controls. Matched traffic skips shared caching, body rewriting and error masking. The console shows the applied switch value on recent edge reports.
 - Random path CC learns successful routes across healthy windows, correlates distributed new paths and origin pressure, and budgets cache-miss and uncached GET/HEAD requests per edge. Includes typed business routes, monitor mode, staged browser challenges, origin limits, incident summaries and backward-compatible storage.

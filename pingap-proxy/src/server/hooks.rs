@@ -264,6 +264,9 @@ impl ProxyHttp for Server {
     {
         debug!(target: LOG_TARGET, "--> response body filter");
         defer!(debug!(target: LOG_TARGET, "<-- response body filter"););
+        if ctx.state.llm_zstd && !session.was_upgraded() {
+            super::gateway::encode_chunk(ctx, body, end_of_stream)?;
+        }
         self.handle_response_body_plugin(session, ctx, body, end_of_stream)?;
         Ok(None)
     }

@@ -17,6 +17,7 @@ bstr = { workspace = true }
 bytes = { workspace = true }
 cfg-if = { workspace = true }
 flate2 = { workspace = true }
+zstd = { workspace = true }
 http = { workspace = true }
 humantime = { workspace = true, optional = true }
 itoa = { workspace = true }

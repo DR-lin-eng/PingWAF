@@ -641,17 +641,20 @@ a preset is almost right but needs conditions the preset cannot express.
 
 ### Response Compression
 
-Use **Site → Caching → Response compression** to let the edge compress
-eligible HTTP responses when the client advertises gzip, Brotli, or Zstandard
-support. PingWAF can compress a plain response from the origin and passes
-through responses that already have a content encoding. Compression happens
-when sending the response, so it works with or without caching, including
-on cache hits. The switch defaults to off for each site.
+Use **Site → Caching → Response compression** to compress eligible plain
+responses at the edge, including cache hits. This site setting starts off.
+The edge honors client weights per
+[RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.3).
+For equal weights, the preferred order is **Zstd → Brotli → gzip**.
+For example, `gzip, br, zstd` selects Zstd and `zstd;q=0, gzip` selects
+gzip. The control plane also offers these codecs. No client offer means an
+uncompressed response. The edge skips already encoded bodies, ranges,
+`no-transform` and ordinary event streams. See also
+[origin compression](deployment.md#origin-compression-upstream_accept_encoding)
+and [model API streaming](#llm-gateway-mode).
 
-Long-lived `text/event-stream` responses are left uncompressed — a compressor
-would buffer the events — as are responses carrying `Cache-Control:
-no-transform` or a byte range. Plain responses get `Vary: Accept-Encoding` so
-a shared cache cannot reuse an identity response for a client that accepts
+Eligible responses include `Vary: Accept-Encoding` to separate variants in
+shared caches regardless of whether the current client requested
 compression. Compression can enable BREACH-style attacks when a response mixes
 a secret with attacker-controlled input; keep the switch off for such pages.
 
@@ -1166,7 +1169,8 @@ For the [listed endpoints](api.md#llm-gateway-mode), PingWAF finishes inspection
 - Managed signatures, CRS, custom expressions and upload rules receive no body. A body predicate is unknown even under negation. A separate branch of an OR can still match a header, path or query.
 - Authentication, IP bans, HTTP filters, TLS and behavioral checks and rate limits still apply. Unresolved access and engine challenges return JSON 403. CC challenges return JSON 429 with `Retry-After`.
 - The existing wire size cap still applies. Oversized declared lengths are refused before forwarding. If a streaming upload exceeds the limit, earlier chunks may already have reached the upstream.
-- Matched routes skip shared caching, response substitution, error masking and edge compression. Origin error bodies pass through unchanged. Suppress sensitive diagnostics at the origin. PingWAF requests identity coding where permitted and sets `X-Accel-Buffering: no`. Other proxies and the provider can still buffer independently.
+- Model API streaming is independent of the ordinary response compression switch. For an explicit, acceptable `zstd` offer, the edge compresses text, JSON, SSE and NDJSON with a per-response Zstd stream and flushes every chunk. Clients that omit or refuse Zstd receive the original stream. Byte ranges, upgrades, already encoded responses and `no-transform` retain their representation.
+- Matched routes skip shared caching, response substitution and error masking. Suppress sensitive diagnostics at the origin. PingWAF requests identity coding where allowed and sets `X-Accel-Buffering: no`. Other intermediaries and the provider may still buffer data.
 - Access logs omit raw request and upstream response headers, the query, referrer and both bodies. Client IP, user agent, request ID, status and byte counts remain available. The OpenTelemetry HTTP URL attribute contains the path only. Review upstream and external logging separately.
 
 Upgrade the control plane and all serving nodes first. The panel counts nodes reporting within three minutes. Older nodes ignore the switch and a restarting node may briefly serve its previous cache. Check the expected nodes and their applied values before sending sensitive traffic. Switch off and wait for synchronization before a downgrade.

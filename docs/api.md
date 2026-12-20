@@ -2658,6 +2658,12 @@ guide](user-guide.md#llm-gateway-mode) for the handling of mixed expressions,
 streaming, logs and rollback. Model selection and authentication stay with
 the existing gateway.
 
+A client that explicitly accepts `zstd` can receive compressed text, JSON,
+SSE and NDJSON. The gateway flushes each chunk independently of the site's
+ordinary compression switch. Omit Zstd or send `zstd;q=0` to keep the
+original model stream. No request body is decoded for inspection on these
+routes, even with `Content-Encoding: zstd`.
+
 The route list follows the APIs documented for
 [OpenAI streaming](https://developers.openai.com/api/docs/guides/streaming-responses),
 [Claude Messages](https://platform.claude.com/docs/en/api/messages/create),
@@ -3366,7 +3372,7 @@ permission.
 | `type_limits` | Per-content-type single-file caps in MiB, keyed by `html/css/js/image/font/media/other`; a missing key follows `max_file_size_mb`. |
 | `cache_type_policy` | The extension-based category presets (see the chapter intro); `null` when unconfigured — the site then relies solely on its cache rules. |
 | `image_optimization` | Per-site image optimization policy: `enabled`, `formats` (`webp`/`avif`), `png_quality`, `jpeg_quality`, `avif_quality`, `webp_quality` (100 = lossless), `avif_speed`. `null` = never configured; `enabled: false` is a deliberate off. |
-| `response_compression_enabled` | Whether the edge compresses eligible responses for clients that advertise a supported encoding. Defaults to `false`. |
+| `response_compression_enabled` | Enable ordinary edge response compression. The default is `false`. For equal client weights use Zstd, then Brotli, then gzip. [LLM gateway mode](#llm-gateway-mode) negotiates streaming Zstd independently. |
 | `global_max_file_size_mb` | The global single-file ceiling every site-level value is clamped against. |
 | `effective_max_file_size_mb` | The resolved cap this site actually enforces: `min(global, max_file_size_mb?)`. |
 | `cache_enabled` / `rule_count` / `enabled_rule_count` | Whether any cache rule of the site is enabled, and how many rules exist / are enabled. |

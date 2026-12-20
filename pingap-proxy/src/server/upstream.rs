@@ -192,8 +192,15 @@ impl Server {
         // request, and can the client decode it) to know whether it owes the
         // client a plaintext body.
         let client = session.req_header();
-        ctx.client_accepts_gzip =
-            accepts_gzip(client.headers.get(ACCEPT_ENCODING));
+        ctx.client_accepts_gzip = client
+            .headers
+            .get_all(ACCEPT_ENCODING)
+            .iter()
+            .any(|v| accepts_gzip(Some(v)));
+        ctx.client_accepts_zstd =
+            pingap_core::encoding::Preferences::from_headers(&client.headers)
+                .explicitly_accepts(pingap_core::encoding::Coding::Zstd);
+        ctx.upstream_accept_encoding_injected = false;
         if ctx.state.llm_gateway {
             gateway::prepare_request(upstream_request)?;
         } else if let Some(encoding) = self.upstream_accept_encoding
@@ -202,7 +209,7 @@ impl Server {
             // Injected on the copy of the request that goes upstream, never on
             // the session's own header: the access log, the cache key and the
             // plugins keep seeing the client's request.
-            let _ = upstream_request.insert_header(ACCEPT_ENCODING, encoding);
+            upstream_request.insert_header(ACCEPT_ENCODING, encoding)?;
             ctx.upstream_accept_encoding_injected = true;
             debug!(
                 target: LOG_TARGET,

@@ -417,6 +417,19 @@ fn test_cache_variance() {
         resp
     };
 
+    let vary = response(&["Accept-Encoding"]);
+    let mut repeated = request(Some("gzip"), None);
+    repeated.append_header("Accept-Encoding", "zstd").unwrap();
+    let mixed = cache_variance(&vary.headers, &repeated, None);
+    assert_ne!(
+        mixed,
+        cache_variance(&vary.headers, &request(Some("gzip"), None), None)
+    );
+    assert_eq!(
+        mixed,
+        cache_variance(&vary.headers, &request(Some("gzip,zstd"), None), None)
+    );
+
     // No Vary: nothing varies, the single-slot behaviour stays.
     assert_eq!(
         None,

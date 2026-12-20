@@ -477,11 +477,12 @@ impl Plugin for SubFilter {
             // reaching the replacer are plaintext, whatever the header still
             // said when this ran. The gzip branch would decompress them a
             // second time.
-            let encoding = if ctx.upstream_gzip_decoded {
-                ContentEncoding::Plain
-            } else {
-                encoding
-            };
+            let encoding =
+                if ctx.upstream_gzip_decoded || ctx.upstream_zstd_decoded {
+                    ContentEncoding::Plain
+                } else {
+                    encoding
+                };
             // Oversized responses are passed through: the replacer buffers
             // the whole body and copies it once per rule.
             if let Some(value) =

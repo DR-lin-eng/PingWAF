@@ -54,8 +54,9 @@ case "${PINGWAF_SMOKE_SUITE:-all}" in
             done
             tail -20 /tmp/h2.log
             exit 1'
-        docker run --rm -i --network "container:$app" --cpus 0.5 --memory 320m --pids-limit 64 \
-            node:26.14.0-bookworm-slim node --input-type=module < scripts/cc-smoke/llm_h2.mjs
+        COPYFILE_DISABLE=1 tar --format=ustar -cf - -C scripts/cc-smoke llm_h2.mjs zstd.mjs | \
+            docker run --rm -i --network "container:$app" --cpus 0.5 --memory 320m --pids-limit 64 \
+                -w /checks node:26.14.0-bookworm-slim sh -ec 'tar -xf - && node llm_h2.mjs'
         docker exec "$app" touch h2-done
         ;;
     *) echo "Expected PINGWAF_SMOKE_SUITE=all, core, http, random-path, llm or llm-h2" >&2; exit 2 ;;

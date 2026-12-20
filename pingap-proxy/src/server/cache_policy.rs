@@ -120,8 +120,21 @@ pub(super) fn cache_variance(
         .collect();
     names.sort();
     names.dedup();
+    // Include all encoding offers. Keep the common single-field cache
+    // key byte-compatible and borrow the combined value until finalize().
+    let combined = names
+        .iter()
+        .any(|name| name == "accept-encoding")
+        .then(|| joined_encodings(&req.headers))
+        .flatten();
     let mut builder = VarianceBuilder::new();
-    for name in names.iter() {
+    for name in &names {
+        if name == "accept-encoding"
+            && let Some(ref value) = combined
+        {
+            builder.add_value(name, value);
+            continue;
+        }
         let value = req
             .headers
             .get(name.as_str())
@@ -130,6 +143,19 @@ pub(super) fn cache_variance(
     }
     builder.finalize()
 }
+
+fn joined_encodings(headers: &http::HeaderMap) -> Option<Vec<u8>> {
+    let mut fields = headers.get_all(http::header::ACCEPT_ENCODING).iter();
+    let first = fields.next()?;
+    let second = fields.next()?;
+    let mut joined = first.as_bytes().to_vec();
+    for value in std::iter::once(second).chain(fields) {
+        joined.push(b',');
+        joined.extend_from_slice(value.as_bytes());
+    }
+    Some(joined)
+}
+
 impl Server {
     /// Generates cache keys for request caching.
     /// Combines:

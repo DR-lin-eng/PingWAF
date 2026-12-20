@@ -15,12 +15,12 @@
 | `category` | string | — | 必须为 `compression`。 |
 | `gzip_level` | int | `0` | 0–9。`0` 禁用 gzip。 |
 | `br_level` | int | `0` | 0–11。`0` 禁用 brotli。 |
-| `zstd_level` | int | `0` | 0–22。`0` 禁用 zstd。 |
+| `zstd_level` | int | `0` | 0–19。更高的值按 19 处理，以满足 HTTP 的 8 MiB 窗口限制。`0` 禁用 zstd。 |
 | `mode` | string | *(下游)* | 设为 `upstream` 使用流式压缩器。 |
 | `min_length` | int | `0` | 仅上游模式：`Content-Length` 低于此值则跳过。 |
 | `decompression` | bool | 缺席 | 键存在则切换对压缩上游响应的解压。 |
 
-算法优先级固定：**zstd > brotli > gzip**。客户端接受的第一个已启用算法胜出。
+按客户端的非零 `q` 权重选择已启用的算法。权重相同时，优先 **Zstd → Brotli → gzip**。LLM 网关使用单独的 Zstd 流式编码器，每块立即刷新。
 
 ## 示例
 
@@ -42,6 +42,7 @@ category = "compression"
 mode = "upstream"
 gzip_level = 6
 br_level = 6
+zstd_level = 3
 min_length = 1024
 ```
 
@@ -54,14 +55,14 @@ min_length = 1024
 3. 客户端接受已启用算法之一。
 4. `min_length` 为 `0`，或存在 `Content-Length` 且至少为 `min_length`。无 `Content-Length` 的响应总会被压缩。
 
-压缩时移除 `Content-Length`，设置 `Transfer-Encoding: chunked` 与 `Content-Encoding`，并增量编码正文。
+压缩时移除旧长度和摘要，弱化强 ETag，设置 `Content-Encoding`。HTTP/1.1 使用分块传输，HTTP/2 使用自身的帧。
 
 上游模式还会把所选编码追加到缓存键，使缓存条目按编码区分。
 
 ## 使用说明
 
-- 下游模式不看 `Content-Type`；pingora 模块有自己的规则。需要显式控制时用上游模式。
+- 下游模式遵循代理的内容类型和最小尺寸限制。上游模式使用显式配置的最小尺寸。
 - 本插件按 token 边界匹配 `Accept-Encoding` 并处理 `q=0`，因此 `x-gzip` 不会启用 gzip，`gzip;q=0` 视为不接受。
-- 下游模式对 `no-transform`、`206`/`Content-Range` 与 `text/event-stream` 不压缩，并为普通响应补 `Vary: Accept-Encoding`，避免共享缓存把未压缩响应复用给接受压缩的客户端。
+- 两种模式均跳过 `no-transform`、范围响应、协议升级、普通 SSE 和 NDJSON。符合条件的响应携带 `Vary: Accept-Encoding`。
 - 压缩已压缩格式（JPEG、PNG、MP4、`.gz`）浪费 CPU。上游模式的 content-type 列表会处理；下游模式依赖上游 `Content-Type` 正确。
 - Brotli 超过 level 9、zstd 超过 level 12 对动态响应收益很小但很吃 CPU。两者用 4–6 是合理默认。

@@ -42,6 +42,7 @@ base64 = { workspace = true }
 # that inspecting the encoded bytes means inspecting nothing. Bounded,
 # in-memory decompression only (see `normalize::body`).
 flate2 = { workspace = true }
+zstd = { workspace = true }
 ipnet = { workspace = true }
 bytes = { workspace = true }
 once_cell = "1"

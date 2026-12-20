@@ -66,7 +66,11 @@ fn gzip_is_read_out_of_the_client_accept_encoding() {
 #[test]
 fn upstream_accept_encoding_config_is_parsed_conservatively() {
     // Unset is the documented default.
-    assert_eq!(Some("gzip"), parse_upstream_accept_encoding(None));
+    assert_eq!(
+        Some("zstd, gzip;q=0.8"),
+        parse_upstream_accept_encoding(None)
+    );
+    assert_eq!(Some("zstd"), parse_upstream_accept_encoding(Some("ZSTD")));
     assert_eq!(Some("gzip"), parse_upstream_accept_encoding(Some("gzip")));
     assert_eq!(Some("gzip"), parse_upstream_accept_encoding(Some("GZIP")));
     // The empty string is the off switch.
@@ -77,49 +81,84 @@ fn upstream_accept_encoding_config_is_parsed_conservatively() {
     assert_eq!(None, parse_upstream_accept_encoding(Some("gzip, br")));
 }
 
-/// Only a gzip body the proxy asked for reaches a client that cannot
-/// decode it.
 #[test]
-fn gzip_fallback_applies_only_to_an_injected_gzip_body() {
-    let header = |status: u16, encoding: &str| {
-        let mut header =
-            ResponseHeader::build(status, None).expect("the header builds");
-        header
-            .insert_header("Content-Encoding", encoding)
-            .expect("valid encoding");
-        header
-    };
-    let injected = Ctx {
-        upstream_accept_encoding_injected: true,
-        ..Ctx::new()
-    };
-    assert!(should_decode_gzip(&injected, &header(200, "gzip")));
-    assert!(should_decode_gzip(&injected, &header(200, "x-gzip")));
-
-    // Nothing was injected: the origin's encoding is the client's own.
-    assert!(!should_decode_gzip(&Ctx::new(), &header(200, "gzip")));
-    // The client can decode it: pass it through untouched.
-    let client_gzip = Ctx {
-        upstream_accept_encoding_injected: true,
-        client_accepts_gzip: true,
-        ..Ctx::new()
-    };
-    assert!(!should_decode_gzip(&client_gzip, &header(200, "gzip")));
-    // Encodings this proxy cannot undo.
-    assert!(!should_decode_gzip(&injected, &header(200, "br")));
-    assert!(!should_decode_gzip(&injected, &header(200, "gzip, br")));
-    // Bodies that must keep the origin's framing.
-    assert!(!should_decode_gzip(&injected, &header(206, "gzip")));
-    assert!(!should_decode_gzip(&injected, &header(304, "gzip")));
-    assert!(!should_decode_gzip(&injected, &header(204, "gzip")));
-    // A declared length over the cap is refused before the headers go out.
-    let mut big = header(200, "gzip");
-    big.insert_header(
-        "Content-Length",
-        (MAX_GZIP_DECODE_BYTES + 1).to_string(),
-    )
-    .expect("valid length");
-    assert!(!should_decode_gzip(&injected, &big));
+fn only_proxy_negotiated_origin_codings_are_decoded() {
+    let server = new_server();
+    for coding in ["zstd", "ZSTD", "gzip", "x-gzip"] {
+        for (injected, supported, expect_decode) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let mut header = ResponseHeader::build(200, None).unwrap();
+            header.insert_header(CONTENT_ENCODING, coding).unwrap();
+            let mut ctx = Ctx {
+                upstream_accept_encoding_injected: injected,
+                client_accepts_gzip: supported,
+                client_accepts_zstd: supported,
+                ..Ctx::new()
+            };
+            server
+                .prepare_origin_encoding(
+                    &mut ctx,
+                    &mut header,
+                    http::Version::HTTP_2,
+                )
+                .unwrap();
+            assert_eq!(
+                expect_decode,
+                ctx.upstream_gzip_decoded || ctx.upstream_zstd_decoded
+            );
+            assert_eq!(
+                !expect_decode,
+                header.headers.contains_key(CONTENT_ENCODING)
+            );
+            assert!(!header.headers.contains_key(TRANSFER_ENCODING));
+            assert_eq!(header.headers[VARY], "Accept-Encoding");
+        }
+    }
+    for (code, encoding) in [
+        (204, "gzip"),
+        (304, "zstd"),
+        (101, "zstd"),
+        (206, "zstd"),
+        (200, "gzip, br"),
+        (200, "br"),
+    ] {
+        let mut h = ResponseHeader::build(code, None).unwrap();
+        h.insert_header(CONTENT_ENCODING, encoding).unwrap();
+        let mut ctx = Ctx {
+            upstream_accept_encoding_injected: true,
+            ..Ctx::new()
+        };
+        let result = server.prepare_origin_encoding(
+            &mut ctx,
+            &mut h,
+            http::Version::HTTP_11,
+        );
+        assert_eq!(result.is_err(), matches!(code, 206 | 200));
+        assert!(!ctx.upstream_gzip_decoded && !ctx.upstream_zstd_decoded);
+    }
+    for name in ["zstd", "gzip"] {
+        let mut h = ResponseHeader::build(200, None).unwrap();
+        h.insert_header(CONTENT_ENCODING, name).unwrap();
+        h.insert_header(CONTENT_LENGTH, (MAX_DECODE_BYTES + 1).to_string())
+            .unwrap();
+        let mut ctx = Ctx {
+            upstream_accept_encoding_injected: true,
+            ..Ctx::new()
+        };
+        assert!(
+            server
+                .prepare_origin_encoding(
+                    &mut ctx,
+                    &mut h,
+                    http::Version::HTTP_11
+                )
+                .is_err()
+        );
+        assert!(h.headers.contains_key(CONTENT_ENCODING));
+    }
 }
 
 /// After the rewrite the headers describe the plaintext: no encoding, no
@@ -134,7 +173,7 @@ fn decode_headers_describe_the_plaintext() {
     header.insert_header("Content-MD5", "ZGVhZGJlZg==").unwrap();
     header.insert_header("Digest", "sha-256=x").unwrap();
     header.insert_header("Vary", "User-Agent").unwrap();
-    decode_headers(&mut header);
+    decode_headers(&mut header, http::Version::HTTP_11).unwrap();
 
     assert!(header.headers.get(CONTENT_ENCODING).is_none());
     assert!(header.headers.get(CONTENT_LENGTH).is_none());
@@ -158,9 +197,11 @@ fn decode_headers_describe_the_plaintext() {
     assert_eq!(
         header
             .headers
-            .get(VARY)
-            .and_then(|value| value.to_str().ok()),
-        Some("User-Agent, Accept-Encoding"),
+            .get_all(VARY)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["User-Agent", "Accept-Encoding"],
         "the origin's Vary is kept and extended"
     );
 
@@ -169,7 +210,7 @@ fn decode_headers_describe_the_plaintext() {
     let mut header = ResponseHeader::build(200, None).expect("builds");
     header.insert_header("ETag", "W/\"abc\"").unwrap();
     header.insert_header("Vary", "Accept-Encoding").unwrap();
-    decode_headers(&mut header);
+    decode_headers(&mut header, http::Version::HTTP_11).unwrap();
     assert_eq!(
         header
             .headers
@@ -187,7 +228,7 @@ fn decode_headers_describe_the_plaintext() {
 
     // A response without `Vary` gains one.
     let mut header = ResponseHeader::build(200, None).expect("builds");
-    decode_headers(&mut header);
+    decode_headers(&mut header, http::Version::HTTP_11).unwrap();
     assert_eq!(
         header
             .headers
@@ -209,7 +250,9 @@ fn fallback_decoder_is_registered_for_a_client_that_cannot_decode() {
         upstream_accept_encoding_injected: true,
         ..Ctx::new()
     };
-    server.apply_upstream_gzip_fallback(&mut ctx, &mut header);
+    server
+        .prepare_origin_encoding(&mut ctx, &mut header, http::Version::HTTP_11)
+        .unwrap();
     assert!(ctx.upstream_gzip_decoded);
     assert!(
         ctx.get_modify_body_handler(GZIP_DECODE_HANDLER).is_some(),
@@ -228,7 +271,9 @@ fn fallback_decoder_is_registered_for_a_client_that_cannot_decode() {
         client_accepts_gzip: true,
         ..Ctx::new()
     };
-    server.apply_upstream_gzip_fallback(&mut ctx, &mut header);
+    server
+        .prepare_origin_encoding(&mut ctx, &mut header, http::Version::HTTP_11)
+        .unwrap();
     assert!(!ctx.upstream_gzip_decoded);
     assert!(ctx.get_modify_body_handler(GZIP_DECODE_HANDLER).is_none());
     assert_eq!(
@@ -331,9 +376,9 @@ fn gzip_decode_failure_terminates_the_response() {
 /// few kilobytes of gzip from becoming a memory lever.
 #[test]
 fn gzip_body_over_the_decode_cap_terminates_the_response() {
-    let raw = gzip(&vec![0u8; MAX_GZIP_DECODE_BYTES + 1024]);
+    let raw = gzip(&vec![0u8; MAX_DECODE_BYTES + 1024]);
     assert!(
-        raw.len() < MAX_GZIP_DECODE_BYTES,
+        raw.len() < MAX_DECODE_BYTES,
         "the fixture must fit the buffer cap to isolate the decoded one"
     );
     let mut decoder = GzipBodyDecoder::new();

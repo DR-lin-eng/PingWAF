@@ -17,7 +17,8 @@
 - **匹配范围** 只看原始方法和完整路径。支持 OpenAI 兼容接口、Claude Messages、Gemini、DeepSeek、通义千问、Azure OpenAI 和 Ollama 等，详见[接口清单](../api.md#llm-gateway-mode)。`/v1/admin`、`/v1/files`、额外后缀和任意自定义前缀沿用原策略。
 - **规则边界** 路径、查询参数、请求头、IP 封禁、认证和 CC 限额仍按站点策略执行。正文条件视为未知，取反后也不能单独触发拦截或放行。混合规则中可独立成立的非正文分支仍然有效。触发访问质询返回 JSON 403，触发 CC 质询返回带 `Retry-After` 的 JSON 429。
 - **请求大小** 仍执行站点和部署的字节上限。有明确长度的超限请求在转发前返回 413。流式请求按块计数，超限时停止转发，之前的字节可能已到达源站。
-- **响应** 跳过共享缓存、正文替换、压缩和敏感报错检查。客户端接受时向源站请求 `identity` 编码，并发送 `X-Accel-Buffering: no` 提示后续代理及时转发。源站返回的错误正文也会原样透传，请在源站隐藏敏感信息。外部 CDN 或源站仍可能自行缓冲。
+- **Zstd 流式响应** 独立于普通站点压缩开关。客户端在 `Accept-Encoding` 中明确接受 `zstd` 时，边缘为文本、JSON、SSE 和 NDJSON 响应创建单独的压缩流，每收到一块立即刷新。省略或拒绝 Zstd 时直接转发。已编码响应、范围请求、协议升级和 `no-transform` 保持原表示。
+- **回源与错误** 当客户端允许时，网关向上游请求 `identity` 编码，并在响应中设置 `X-Accel-Buffering: no`。跳过共享缓存、正文替换和敏感报错检查。请在源站隐藏敏感报错。外部 CDN 或源站仍可能自行缓冲。
 - **日志** 站点访问日志不保存原始请求头、上游响应头、查询串、来源页及双向正文。保留来源 IP、User-Agent、请求 ID、状态和字节统计。OpenTelemetry 的 HTTP 地址属性只记录路径。上游和外部日志需单独管理。
 
 **升级与回退** 请先升级控制面和服务节点。页面统计最近 3 分钟上报的节点，旧节点忽略此开关。启动时节点可能短暂使用旧缓存，切换后请确认所有预期节点已上报并生效，再接入敏感流量。降级前关闭开关并等节点同步。关闭不会删除历史日志。
@@ -704,12 +705,14 @@ pingwaf-tunnel status [--config PATH]
 
 ## 缓存与响应压缩（Cache & response compression）
 
-站点可在控制台 **缓存 → 响应压缩** 开启按站点的响应压缩：客户端支持 gzip、Brotli 或 Zstandard 时，边缘压缩符合条件的响应。开关默认关闭，与缓存规则无关（缓存命中时同样生效）。
+进入 **站点 → 缓存 → 响应压缩** 开启普通响应压缩。默认关闭，缓存命中和未命中时都可用。按客户端 `q` 权重选择编码，权重相同时优先 **Zstd → Brotli → gzip**。例如 `gzip, br, zstd` 选择 Zstd，`zstd;q=0, gzip` 选择 gzip。控制台也支持相同的优先顺序。
 
-- `no-transform`、`206`/`Content-Range` 与 `text/event-stream` 响应不压缩（事件流被压缩器缓冲会延迟推送）。
+- 普通站点的 SSE、NDJSON、范围响应和 `no-transform` 不压缩。[LLM 网关模式](#llm-网关模式) 单独协商逐块刷新的 Zstd 流。
+- 普通请求没有指定编码时，默认回源优先请求 Zstd 并兼容 gzip，代理向客户端发送解压后的数据。可将 `[basic] upstream_accept_encoding` 设为 `"gzip"`、`"zstd"` 或 `""`，分别指定单一编码或关闭注入。详见[回源压缩](../deployment.md#origin-compression-upstream_accept_encoding)。
+- 普通站点开启正文检查时，支持有上限的 Zstd 解码。解压结果仅用于检查，上游仍收到原始请求字节。
 - 普通响应补 `Vary: Accept-Encoding`，避免共享缓存把未压缩响应复用给接受压缩的客户端。
 - 压缩可能放大 BREACH 类侧信道：响应中同时含机密信息和用户可控输入时请保持关闭。
-- 配置经 `PUT /sites/{site_id}/cache/settings` 的 `response_compression_enabled` 字段保存。
+- 配置经 `PUT /sites/{site_id}/cache-settings` 的 `response_compression_enabled` 字段保存。
 
 ## 安全相关摘要（Security）
 

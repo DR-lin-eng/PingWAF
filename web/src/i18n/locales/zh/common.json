@@ -1,7 +1,7 @@
 {
   "llmGateway": {
     "title": "LLM 网关模式",
-    "hint": "匹配的模型接口不审查请求和响应正文，按块转发。IP 封禁、认证、限流和请求大小限制仍生效。",
+    "hint": "匹配的接口不审查双向正文。客户端明确支持 Zstd 时优先压缩并逐块刷新，否则直接转发。IP 封禁、认证、限流和请求大小限制仍生效。",
     "scope": "查看支持的接口和防护范围",
     "providers": "支持 OpenAI 兼容接口、Claude、Gemini、DeepSeek、通义千问、Azure OpenAI 和 Ollama 等。仅匹配指定的方法和路径，下面是常见示例。",
     "policy": "内置规则、CRS、自定义规则和上传检查均不读取正文。路径、查询参数和请求头仍按站点策略检查，其他路径不受影响。",
@@ -597,7 +597,7 @@
         "isRegex": "正则",
         "addRule": "添加规则",
         "removeRule": "删除规则",
-        "gzipHint": "压缩响应（gzip/br）下替换不生效。",
+        "gzipHint": "支持对 gzip、deflate、Brotli 和 Zstd 响应进行替换。LLM 网关接口跳过正文替换。",
         "empty": "暂无替换规则，添加一条以开始替换响应内容。"
       },
       "cloneDomainConflict": "该域名已被其他站点使用。",
@@ -1326,7 +1326,7 @@
       },
       "compressionTitle": "响应压缩",
       "compressionSwitch": "在边缘压缩响应",
-      "compressionHint": "客户端支持时，使用 gzip、Brotli 或 Zstandard 压缩符合条件的响应。无论是否开启缓存均可使用。",
+      "compressionHint": "按客户端偏好压缩普通响应，同等条件下优先使用 Zstd，其次为 Brotli 和 gzip。缓存关闭时也可用。LLM 网关独立协商并逐块刷新。",
       "compressionSaved": "响应压缩设置已保存",
       "imageOptimTitle": "图片优化",
       "imageOptimHint": "把 JPEG / PNG 响应重新编码为浏览器已支持且更小的格式。在缓存之后执行：命中缓存直接返回已存内容，未命中则在返回前优化。",

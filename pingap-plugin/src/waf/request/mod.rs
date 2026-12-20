@@ -136,6 +136,17 @@ impl<'a> Request<'a> {
             .filter(|site| site.llm_gateway_enabled)
             .and_then(|_| pingwaf_waf::llm::Route::classify(&method, &path));
         ctx.state.llm_gateway = llm_route.is_some();
+        ctx.state.llm_zstd = ctx.state.llm_gateway && {
+            use pingap_core::encoding::{Coding, Preferences, no_transform};
+            let headers = &session.req_header().headers;
+            let prefs = Preferences::from_headers(headers);
+            prefs.explicitly_accepts(Coding::Zstd)
+                && prefs.select(|c| c == Coding::Zstd).is_some()
+                && !no_transform(headers)
+                && !headers.contains_key(http::header::RANGE)
+                && !headers.contains_key(http::header::UPGRADE)
+                && !headers.contains_key(http::header::SEC_WEBSOCKET_KEY)
+        };
         let body_limit = if ctx.state.llm_gateway {
             referer.clear();
             0
