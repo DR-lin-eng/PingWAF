@@ -5,7 +5,7 @@ use axum::extract::{Path, State};
 use axum::routing::get;
 use axum::Json;
 use axum::Router;
-use pingwaf_proto::{HttpDefense, WafAutoBan};
+use pingwaf_proto::{HttpDefense, RandomPathConfig, WafAutoBan};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -20,7 +20,7 @@ use crate::models::waf_settings;
 
 mod policy;
 use policy::merge_policy;
-pub(crate) use policy::{read_auto_ban, read_http_defense};
+pub(crate) use policy::{read_auto_ban, read_http_defense, read_random_path};
 
 /// Attack categories a site can downgrade to monitor-only. Must stay in sync
 /// with `CategorySet::parse_name` in `pingwaf-waf`.
@@ -99,6 +99,8 @@ pub struct UpdateWafSettingsRequest {
     pub body_stage_timeout_secs: Option<i32>,
     pub auto_ban: Option<WafAutoBan>,
     pub http_defense: Option<HttpDefense>,
+    pub random_path_cc: Option<RandomPathConfig>,
+    pub random_path_if_updated_at: Option<chrono::DateTime<chrono::Utc>>,
     pub http_defense_if_updated_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -123,6 +125,8 @@ pub struct WafSettingsResponse {
     pub body_stage_timeout_secs: i32,
     pub auto_ban: WafAutoBan,
     pub http_defense: HttpDefense,
+    pub random_path_cc: RandomPathConfig,
+    pub random_path_revision: i64,
     pub http_defense_nodes: crate::grpc::cache_status::DefenseNodes,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
@@ -130,7 +134,12 @@ pub struct WafSettingsResponse {
 
 impl From<waf_settings::Model> for WafSettingsResponse {
     fn from(row: waf_settings::Model) -> Self {
+        let random = read_random_path(&row.auto_ban).unwrap_or_default();
         Self {
+            random_path_cc: random
+                .config
+                .unwrap_or_else(RandomPathConfig::disabled),
+            random_path_revision: random.revision,
             auto_ban: read_auto_ban(&row.auto_ban),
             http_defense: read_http_defense(&row.auto_ban).unwrap_or_default(),
             http_defense_nodes: Default::default(),
@@ -227,12 +236,25 @@ async fn update_waf_settings(
     load_site_write(&state.db, id, &current).await?;
 
     let row = find_or_create(&state, id).await?;
-    let policy_change =
-        payload.http_defense.is_some() || payload.auto_ban.is_some();
+    let policy_change = payload.http_defense.is_some()
+        || payload.auto_ban.is_some()
+        || payload.random_path_cc.is_some();
+    if matches!((payload.http_defense_if_updated_at,payload.random_path_if_updated_at), (Some(a),Some(b)) if a!=b)
+    {
+        return Err(ApiError::Conflict(
+            "WAF settings revisions disagree".into(),
+        ));
+    }
+    if let Some(config) = &payload.random_path_cc {
+        config
+            .validate()
+            .map_err(|e| ApiError::BadRequest(e.into()))?;
+    }
     // Concurrent partial updates of the shared JSON column must never
     // overwrite one another, even when the old auto-ban editor omits a revision.
     let revision = payload
         .http_defense_if_updated_at
+        .or(payload.random_path_if_updated_at)
         .or_else(|| policy_change.then_some(row.updated_at));
     let stored_policy = policy_change.then(|| row.auto_ban.clone());
     let mut active: waf_settings::ActiveModel = row.into();
@@ -295,8 +317,12 @@ async fn update_waf_settings(
         .await?;
     }
     if let Some(stored) = stored_policy {
-        active.auto_ban =
-            Set(merge_policy(stored, payload.auto_ban, payload.http_defense));
+        let mut merged =
+            merge_policy(stored, payload.auto_ban, payload.http_defense);
+        if let Some(config) = payload.random_path_cc {
+            policy::write_random_path(&mut merged, config);
+        }
+        active.auto_ban = Set(merged);
     }
     // An update whose every field stays unchanged is silently dropped by
     // SeaORM; touching updated_at guarantees the row round-trips.

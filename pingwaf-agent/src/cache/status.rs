@@ -179,6 +179,8 @@ impl RuleCache {
             out.push(proto::SiteStatus {
                 url_admission_supported: true,
                 http_defense_supported: true,
+                random_path_supported: true,
+                random_path: self.random_path_status(site),
                 url_cc,
                 tls_client_hello: self
                     .hello

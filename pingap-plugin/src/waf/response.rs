@@ -17,6 +17,7 @@ impl WafPlugin {
         }
 
         traffic::record_origin(ctx, status);
+        request::random_path::origin_response(ctx, status);
         defense::record_origin(ctx, status);
         defense::protect_cache(ctx, upstream_response)?;
 
@@ -86,6 +87,9 @@ impl WafPlugin {
         } else {
             String::new()
         };
+        if matches!(cache_status.as_str(), "hit" | "stale-updating" | "stale") {
+            request::random_path::cached(ctx);
+        }
         if cache_status == "hit" {
             traffic::record_cached(ctx, upstream_response.status.as_u16());
         }

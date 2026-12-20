@@ -91,4 +91,5 @@ impl UrlCcRule {
 }
 
 mod http_defense;
+pub mod random_path;
 mod url_cc;

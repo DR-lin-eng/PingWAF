@@ -65,6 +65,8 @@ struct Report {
     url_cc: Vec<pingwaf_proto::UrlCcStatus>,
     url_admission_supported: bool,
     http_defense_supported: bool,
+    random_path_supported: bool,
+    random_path: Option<pingwaf_proto::RandomPathStatus>,
     domain: String,
     disk_bytes: u64,
     quota_bytes: u64,
@@ -121,6 +123,8 @@ impl CacheStatusRegistry {
                     adaptive_cc: status.adaptive_cc,
                     url_admission_supported: status.url_admission_supported,
                     http_defense_supported: status.http_defense_supported,
+                    random_path_supported: status.random_path_supported,
+                    random_path: status.random_path,
                     url_cc: status
                         .url_cc
                         .iter()
@@ -180,6 +184,36 @@ impl CacheStatusRegistry {
             "signals": pingwaf_proto::cc_signal::labels(sample.signal_flags),
             "last_signals": pingwaf_proto::cc_signal::labels(sample.last_pressure_flags),
         })).collect()
+    }
+
+    /// A missing sample differs from a node running a zero-traffic policy.
+    /// Return the revision with every sample so the console never attributes
+    /// counters to a newly changed configuration.
+    pub async fn random_path(&self, site_id: Uuid) -> Vec<serde_json::Value> {
+        let cutoff = Utc::now() - chrono::Duration::minutes(3);
+        let mut reports: Vec<_> = {
+            let inner = self.inner.read().await;
+            inner
+                .sites
+                .get(&site_id)
+                .into_iter()
+                .flatten()
+                .filter(|(_, r)| r.reported_at >= cutoff)
+                .map(|(id, r)| {
+                    (*id, r.reported_at, r.random_path_supported, r.random_path)
+                })
+                .collect()
+        };
+        reports.sort_by_key(|r| r.0);
+        reports.into_iter().map(|(id,reported_at,supported,sample)|{
+            let last=sample.map_or(0, |s|s.last_signal_flags);
+            let flags=sample.map_or(0, |s|s.signal_flags);
+            serde_json::json!({
+                "agent_id":id, "reported_at":reported_at,"supported":supported,"sample":sample,
+                "signals":pingwaf_proto::random_path::labels(flags),
+                "last_signals":pingwaf_proto::random_path::labels(last),
+            })
+        }).collect()
     }
 
     pub async fn defense_nodes(&self, site_id: Uuid) -> DefenseNodes {
@@ -386,8 +420,51 @@ mod tests {
             url_cc: Vec::new(),
             url_admission_supported: false,
             http_defense_supported: false,
+            random_path_supported: false,
+            random_path: None,
             tls_client_hello: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn random_path_status_preserves_caps_revision_and_site_scope() {
+        let cache = CacheStatusRegistry::new();
+        let site = Uuid::new_v4();
+        let legacy = Uuid::new_v4();
+        let mut entry = status(site, "edge.test", 0, 0);
+        cache.record_heartbeat(legacy, &[entry.clone()]).await;
+        entry.random_path_supported = true;
+        entry.random_path = Some(pingwaf_proto::RandomPathStatus {
+            revision: 55,
+            level: 3,
+            last_new_rps: 36,
+            throttled: 11,
+            signal_flags: pingwaf_proto::random_path::DISTRIBUTED,
+            last_signal_flags: pingwaf_proto::random_path::SLOW,
+            ..Default::default()
+        });
+        cache.record_heartbeat(Uuid::new_v4(), &[entry]).await;
+        assert!(cache.random_path(Uuid::new_v4()).await.is_empty());
+        let reports = cache.random_path(site).await;
+        assert_eq!(reports.len(), 2);
+        let current = reports.iter().find(|n| n["supported"] == true).unwrap();
+        assert_eq!(current["sample"]["revision"], 55);
+        assert_eq!(current["signals"][0], "distributed");
+        assert_eq!(current["last_signals"][0], "slow");
+        assert!(reports
+            .iter()
+            .any(|n| n["supported"] == false && n["sample"].is_null()));
+        cache
+            .inner
+            .write()
+            .await
+            .sites
+            .get_mut(&site)
+            .unwrap()
+            .get_mut(&legacy)
+            .unwrap()
+            .reported_at = Utc::now() - chrono::Duration::minutes(4);
+        assert_eq!(cache.random_path(site).await.len(), 1);
     }
 
     #[tokio::test]

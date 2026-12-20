@@ -1,7 +1,40 @@
-//! Translate the legacy JSON column to two independently editable API
+//! Translate the legacy JSON column to independently editable API
 //! properties without requiring a new SeaORM migration for an additive option.
 
-use pingwaf_proto::{HttpDefense, WafAutoBan};
+use pingwaf_proto::{
+    HttpDefense, RandomPathConfig, RandomPathPolicy, WafAutoBan,
+};
+
+/// Keep the new control separate from HttpDefense: an older server that
+/// rejects unknown nested fields must still be able to apply that policy.
+pub(crate) fn read_random_path(
+    value: &serde_json::Value,
+) -> Option<RandomPathPolicy> {
+    let policy: RandomPathPolicy =
+        serde_json::from_value(value.get("random_path_cc")?.clone()).ok()?;
+    policy.valid().then_some(policy)
+}
+
+pub(super) fn write_random_path(
+    stored: &mut serde_json::Value,
+    config: RandomPathConfig,
+) {
+    if read_random_path(stored)
+        .is_some_and(|old| old.config.as_ref() == Some(&config))
+    {
+        return;
+    }
+    if config == RandomPathConfig::disabled() {
+        if let Some(object) = stored.as_object_mut() {
+            object.remove("random_path_cc");
+        }
+    } else {
+        stored["random_path_cc"] = serde_json::json!(RandomPathPolicy {
+            config: Some(config),
+            revision: chrono::Utc::now().timestamp_micros(),
+        });
+    }
+}
 
 pub(crate) fn read_auto_ban(value: &serde_json::Value) -> WafAutoBan {
     serde_json::from_value::<WafAutoBan>(value.clone())
@@ -78,5 +111,29 @@ mod tests {
             Some(HttpDefense::default()),
         );
         assert_eq!(downgraded, old);
+    }
+
+    #[test]
+    fn random_path_is_independent_of_http_and_legacy_policy_replacements() {
+        let old = serde_json::json!(WafAutoBan::LEGACY);
+        let mut json = old.clone();
+        let mut policy = RandomPathConfig::disabled();
+        policy.mode = "block".into();
+        write_random_path(&mut json, policy.clone());
+        let original = read_random_path(&json).unwrap();
+        assert_eq!(read_auto_ban(&json), WafAutoBan::LEGACY);
+        assert_eq!(read_http_defense(&json), Some(HttpDefense::default()));
+        let mut json = merge_policy(
+            json,
+            Some(WafAutoBan::RECOMMENDED),
+            Some(HttpDefense::default()),
+        );
+        write_random_path(&mut json, policy);
+        assert_eq!(read_random_path(&json), Some(original));
+        assert_eq!(read_auto_ban(&json), WafAutoBan::RECOMMENDED);
+        json["random_path_cc"]["config"]["min_sources"] = serde_json::json!(77);
+        assert!(read_random_path(&json).is_none());
+        write_random_path(&mut json, RandomPathConfig::disabled());
+        assert_eq!(json, serde_json::json!(WafAutoBan::RECOMMENDED));
     }
 }

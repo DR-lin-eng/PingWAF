@@ -33,5 +33,6 @@ docker cp scripts/cc-smoke/. "$app:/test/"
 case "${PINGWAF_SMOKE_SUITE:-all}" in
     all) docker exec "$app" python3 -Bu suite.py ;;
     http) docker exec "$app" python3 -Bu http_defense.py ;;
-    *) echo "Expected PINGWAF_SMOKE_SUITE=all or http" >&2; exit 2 ;;
+    random-path) docker exec "$app" python3 -Bu random_path.py ;;
+    *) echo "Expected PINGWAF_SMOKE_SUITE=all, http or random-path" >&2; exit 2 ;;
 esac

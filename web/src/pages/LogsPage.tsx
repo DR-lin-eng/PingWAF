@@ -134,6 +134,7 @@ const httpControls = new Set([
  */
 function ruleLink(event: SecurityEvent): string {
   const base = `/sites/${event.site_id}`
+  if (event.rule_id === 'random_path_cc') return `${base}/security/protection?tab=cc&random_path=1`
   if (httpControls.has(event.rule_id ?? '')) return `${base}/security/protection?tab=http`
   const rule = encodeURIComponent(event.rule_id ?? '')
   switch (event.event_type) {

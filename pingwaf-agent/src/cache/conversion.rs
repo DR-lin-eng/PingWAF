@@ -253,6 +253,11 @@ impl RuleCache {
                 w.body_stage_timeout_secs
             },
             auto_ban: w.auto_ban,
+            random_path_cc: w
+                .random_path_cc
+                .as_ref()
+                .filter(|p| p.valid())
+                .cloned(),
             http_defense: w
                 .http_defense
                 .as_ref()

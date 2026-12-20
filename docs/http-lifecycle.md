@@ -108,6 +108,15 @@ in this order and **the first one that answers ends the request**:
 | 7 | Explicit rate limits | Site → Security → Rate limiting | Check request and response-based rules. |
 | 8 | WAF engine | Site → Web protection | Inspect signatures, expressions and scores. Staged request bodies may deliver the final verdict. |
 
+Random path CC stores the original GET/HEAD path classification and trusted
+client identity during the early pass. The actual gate runs at
+`ProxyUpstream`, after cache lookup and before upstream peer selection.
+Cache hits bypass the origin budget. Retries reuse the original admission.
+Final upstream headers or request teardown free the concurrency slot.
+Generated 429 and challenge responses have one access record and do not
+feed origin error statistics. The CC master, observation and CC exclusions
+govern the feature independently of the WAF engine mode.
+
 Directory scanning uses the final origin response hook. Only selected GET
 or HEAD requests that end in a real upstream 404 count. A cache hit cannot
 spend this quota. A temporary ban affects subsequent requests. Challenge

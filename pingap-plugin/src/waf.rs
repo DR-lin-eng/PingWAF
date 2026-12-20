@@ -225,6 +225,9 @@ impl Plugin for WafPlugin {
         session: &mut Session,
         ctx: &mut Ctx,
     ) -> pingora::Result<RequestPluginResult> {
+        if step == PluginStep::ProxyUpstream {
+            return Ok(request::random_path::before_origin(self, session, ctx));
+        }
         if step != self.plugin_step {
             return Ok(RequestPluginResult::Skipped);
         }
@@ -294,6 +297,7 @@ impl Plugin for WafPlugin {
             return Ok(result);
         }
         request.track_defense(ctx);
+        request.plan_random_path(ctx);
         request.inspect(session, ctx)
     }
 

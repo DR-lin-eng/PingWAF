@@ -110,6 +110,7 @@ impl RuleCache {
         });
 
         self.sync_url_cc(&site_id, &site_rules);
+        self.sync_random_paths(&site_rules);
         info!(site_id = %site_id, domain = %domain, "Updated rule cache from bundle");
 
         // The bundle may have changed a site's cache rules, so the per-domain
@@ -344,6 +345,7 @@ impl RuleCache {
             }
         }
         drop(current);
+        self.refresh_random_paths();
 
         // Sites that left enforcing mode lose their WAF auto-blocks, the
         // same way as on a single-bundle update.

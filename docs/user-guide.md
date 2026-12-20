@@ -2082,6 +2082,48 @@ Open **Sites → Protection → Rate limiting and challenge**. Enable CC and ada
 - Three consecutive windows with origin impact lower the repeat threshold. When one route dominates at least 65% of the sample, protection also challenges new HTML navigations to that route and sheds alternate sessionless GET/HEAD requests to it. Ordinary writes never receive that first-visit treatment.
 - Three quiet windows reduce the level by one. Global observation records adaptive decisions without enforcing them. Existing CC path exemptions and site-bound clearance cookies are respected. These signals describe application pressure, not upstream link saturation.
 
+### Random path CC protection
+
+Under **Sites → Web protection → Rate limiting and challenge**, save the
+CC master switch, then open **Random path CC protection**. This opt-in
+control works independently of site adaptation and URL rules. Upgrade all
+serving edges first. Start in monitor mode and verify trusted client IPs.
+Global observation takes precedence.
+
+Each edge pools GET and HEAD traffic across a site's aliases. Only requests
+that still need an origin after cache lookup enter the budget. Changing a
+query does not create a new path. A different address for every request and
+an origin that returns 200 for every path are both covered. A single hot
+route still belongs in [URL protection](#url-level-protection).
+
+Use narrow business templates such as `/article/{id}`, `/user/{uuid}`,
+`/assets/app.{hash}.js`, an exact `/health` path, or `/public/*` for the
+descendants of that directory. Templates exempt only this control. A file
+suffix or an arbitrary Cookie or Authorization header grants no exemption.
+CC path exclusions, challenge/rate-limit path exceptions and reporting
+exceptions with **Skip CC too** apply. Writes remain subject to the other
+layers.
+
+The edge learns successful paths across two healthy two-second windows.
+Probation lasts two minutes, learned paths age out after 15 minutes, and
+pressure freezes learning. The table has 2,048 slots per active site and
+contains hashes. Evaluate traffic against the new-path rate and share, path
+diversity, lexical hints, source fan-out, cache misses, backlog, latency,
+404/405, 429 and 5xx responses. Sustained pressure moves from watching
+(L1) to optional HTML challenges (L2), a shared origin rate and concurrency
+limit (L3), and a quarter of those limits for unverified traffic (L4).
+A severe burst can enter L3 early. Detection takes samples first, so some
+initial requests can reach the origin. Two quiet intervals lower the level
+by one. Recovery retains the last incident summary.
+
+The defaults are 30 new requests/s, 70% new, 12 source addresses, an
+origin budget of 30 requests/s and 16 concurrent requests, and 800 ms for
+slow responses. Tune these against peak traffic **per edge**. The limits
+apply to new paths during mitigation. Cache hits, learned paths and declared
+business paths do not compete for those slots. The dashboard links to
+`random_path_cc` events, distinguishes simulation from enforcement and
+ignores stale policy revisions. See the [configuration](api.md#random_path_cc).
+
 ### URL-level protection
 
 Use **Sites → Web protection → Rate limiting and challenge → URL protection**.

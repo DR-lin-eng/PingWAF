@@ -7,6 +7,7 @@ use super::*;
 mod admission;
 mod authorize;
 mod inspection;
+pub(super) mod random_path;
 
 pub(super) struct Request<'a> {
     plugin: &'a WafPlugin,

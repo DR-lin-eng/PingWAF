@@ -32,6 +32,7 @@ pub(super) struct SiteContext {
     pub(super) hello: Option<Arc<arc_swap::ArcSwapOption<[u8; 32]>>>,
     pub(super) automation: Vec<traffic::Exception>,
     pub(super) adaptive: Option<traffic::Adaptive>,
+    pub(super) random_path: Option<request::random_path::Policy>,
     /// AI crawler families with an explicit action; empty when the site has
     /// no AI crawler policy.
     pub(super) ai_bots: Vec<AiBotRule>,
@@ -116,6 +117,7 @@ impl SiteContext {
                 site_rules.bot_protection.as_ref(),
             ),
             adaptive: traffic::Adaptive::build(site_rules),
+            random_path: request::random_path::Policy::build(site_rules),
             bot: site_rules
                 .bot_protection
                 .as_ref()

@@ -2601,6 +2601,55 @@ existing site preserves the historical one-hit, 600-second ban. Changing
 that behavior requires Agent 0.33.30 or newer on the site's serving nodes.
 Disabling automatic bans clears the site's WAF-originated bans and counters.
 
+#### `random_path_cc`
+
+Opt-in protection for GET and HEAD requests spread over many new paths,
+including sites that return 200 for unknown routes. Saved with the WAF
+settings for compatibility with migration 132. The CC master switch and
+global observation mode govern execution, separately from the WAF engine
+and the older adaptive and URL policies.
+
+Send the complete `random_path_cc` object and copy the last GET's
+`updated_at` into `random_path_if_updated_at`. A conflict returns 409.
+Omitting `random_path_cc` preserves it, including on unrelated auto-ban and
+HTTP protection writes. GET and PUT also return `random_path_revision`,
+the server-issued revision for comparing [node samples](#get-sitessite_idchallengerandom-path-status).
+It is zero for an absent policy. The following example starts in monitor mode.
+
+```json
+{
+  "random_path_if_updated_at": "2026-12-20T00:00:00Z",
+  "random_path_cc": {
+    "mode": "monitor",
+    "min_rps": 30,
+    "new_percent": 70,
+    "min_sources": 12,
+    "max_rps": 30,
+    "max_inflight": 16,
+    "latency_ms": 800,
+    "challenge_browsers": true,
+    "normal_paths": ["/article/{id}", "/user/{uuid}", "/assets/app.{hash}.js", "/health"]
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `mode` | `off` by default, `monitor` for simulation, `block` for graduated enforcement |
+| `min_rps` | 1–1,000,000 new path requests/s, averaged over two seconds |
+| `new_percent` | 30–100 percent of eligible origin candidates on unfamiliar paths. Severe origin impact with at least twice the rate floor can also qualify |
+| `min_sources` | 2–64 distinct resolved source IPs for the distributed signal |
+| `max_rps`, `max_inflight` | 1–1,000,000 requests/s and 1–100,000 concurrent requests for unfamiliar paths per edge during mitigation. The rolling rate keeps a partial 100 ms slice to avoid boundary bursts |
+| `latency_ms` | 20–60,000 ms for slow final origin headers |
+| `challenge_browsers` | Challenge eligible unverified GET navigations from L2. When false, rate and concurrency enforcement still apply from L3 |
+| `normal_paths` | Up to 32 unique paths of at most 256 bytes. Exact path, descendants via `/prefix/*`, a 1–20 digit `{id}`, a dashed `{uuid}` or an 8–64 hex `{hash}`. Only a final filename may embed `{hash}`. Queries, dot segments, percent escapes and `/*` are invalid |
+
+The settings page is under [Random path CC protection](user-guide.md#random-path-cc-protection).
+Use the `random_path_cc` rule ID to correlate security events. The early
+request pass keeps the original path and trusted source. The actual limit
+is checked after cache lookup, before origin peer selection. It does not
+ban individual IP addresses or charge a cache hit.
+
 #### `http_defense`
 
 Optional, per-site controls. Omitting this property preserves it, sending
@@ -5131,6 +5180,32 @@ buckets are conservative counts capped at 256. A signal alone does not
 imply an attack. Only final upstream responses supply latency, 401/403,
 404/405, 429 and 5xx samples. `observed` counts would-be interventions
 separately from `mitigated`.
+
+### GET /sites/{site_id}/challenge/random-path-status
+
+Requires read access to this site. Returns one row per reporting edge from
+the last three minutes with `agent_id`, `reported_at`, `supported`, `sample`,
+`signals` and `last_signals`. An empty list means no recent heartbeat.
+Older agents report `supported: false`. A null sample means the module is
+inactive or has not been applied. Match `sample.revision` to the site's
+`random_path_revision` before displaying counters.
+
+- `level` runs from 0 (normal) to 4 (strict). `observe` marks simulated
+  actions. `last_level`, `last_pressure_at` (Unix seconds), `last_new_rps`,
+  `last_sources` and `last_distinct_percent` survive recovery.
+- Completed two-second samples report `new_rps`, `new_percent`,
+  `distinct_percent`, `random_percent`, `sources` (capped at 64),
+  `window_cache_lookups`, `cache_miss_percent`, `slow_percent`,
+  `error_percent` (429 or 5xx) and `missing_percent` (404 or 405).
+  Skip the cache percentage when the lookup count is zero.
+- `inflight`, `baseline_rps` and `known_paths` are gauges. The cumulative
+  `attempts` equal `admitted` plus `challenged` plus `throttled`.
+  `observed` is a subset of admitted traffic. `cache_hits`, `cache_misses`,
+  `known_requests` and `excluded` are separate counters. A policy or
+  effective mode change, CC disable or process restart resets the detector.
+- Signals include `surge`, `novel`, `diverse`, `random`, `distributed`,
+  `miss`, `backlog`, `slow`, `missing` and `errors`. Heartbeats contain
+  aggregate measurements only.
 
 ### GET /sites/{site_id}/challenge/url-status
 

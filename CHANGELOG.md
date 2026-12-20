@@ -12,6 +12,7 @@ verbatim for reference and attribution, and is not maintained here.
 
 ### Added
 
+- Random path CC learns successful routes across healthy windows, correlates distributed new paths and origin pressure, and budgets cache-miss and uncached GET/HEAD requests per edge. Includes typed business routes, monitor mode, staged browser challenges, origin limits, incident summaries and backward-compatible storage.
 - Opt-in HTTP protection filters methods, media types and headers, suppresses sensitive error bodies, and temporarily bans repeated challenge failures or scans involving multiple missing paths. The dashboard reports edge support and links policy events to their settings. No schema migration is needed.
 - URL-level CC rules support independent per-edge limits, historical baselines, scoped monitoring, browser challenges and 429 responses. The console links recent hot paths to rules and each rule to its own security events. Migration 132 starts with no rules.
 - URL rules now support opt-in per-IP burst budgets, FIFO waiting rooms for GET navigations, selected upstream 4xx and Basic-auth failure cooldowns, bounded occupancy counters and mixed-version edge capability reporting. APIs receive JSON 429 responses while eligible browser navigations receive the waiting or challenge page.
@@ -24,6 +25,7 @@ verbatim for reference and attribution, and is not maintained here.
 
 ### Fixed
 
+- Submit a browser challenge once per page even when a rejection arrives before the countdown ends. A single failed navigation no longer spends two failed-verification slots.
 - Preserve primary names, aliases, proxy trust, forwarding and pause state across rule-only updates.
 - Finish origin timing before response plugins read it, so CC detection receives actual latency. Adapt traffic geography and ASN rankings to the available panel width.
 - Dynamic IP bans now page through large reports, count matching CIDR events and reflect the last expiry across edges. Active streams refresh site visibility after configuration changes.

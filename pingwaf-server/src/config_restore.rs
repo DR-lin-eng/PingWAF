@@ -637,6 +637,15 @@ fn sanitise_restored_row(table: &str, row: &mut Value) -> RowSanitisation {
         },
         "waf_settings" => {
             if row.get("auto_ban").is_some_and(|value| {
+                value.get("random_path_cc").is_some()
+                    && crate::api::waf_settings::read_random_path(value)
+                        .is_none()
+            }) {
+                return RowSanitisation::Skip(
+                    "invalid random-path CC settings".into(),
+                );
+            }
+            if row.get("auto_ban").is_some_and(|value| {
                 crate::api::waf_settings::read_http_defense(value).is_none()
             }) {
                 return RowSanitisation::Skip(

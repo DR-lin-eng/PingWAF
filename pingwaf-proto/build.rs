@@ -104,6 +104,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .field_attribute("HttpDefense.challenge", r#"#[serde(default, skip_serializing_if = "Option::is_none")]"#)
         .field_attribute("HttpDefense.directory", r#"#[serde(default, skip_serializing_if = "Option::is_none")]"#)
         .field_attribute("HttpDefense.errors", r#"#[serde(default, skip_serializing_if = "Option::is_none")]"#)
+        .type_attribute("RandomPathConfig", "#[derive(serde::Serialize, serde::Deserialize)] #[serde(deny_unknown_fields)]")
+        .type_attribute("RandomPathPolicy", "#[derive(serde::Serialize, serde::Deserialize)] #[serde(deny_unknown_fields)]")
+        .type_attribute("RandomPathStatus", "#[derive(serde::Serialize, serde::Deserialize)]")
         .compile_protos(&protos, &includes)?;
 
     Ok(())

@@ -23,6 +23,7 @@ mod defense;
 pub use defense::{DefenseHit, DefenseKind, DefenseSignal};
 pub use proto::{HttpDefense, HttpHeaderRule};
 mod persist;
+pub mod random_path;
 pub mod url_cc;
 
 mod blocks;
@@ -300,6 +301,7 @@ pub struct RuleCache {
     inner: ArcSwap<CachedRules>,
     adaptive: DashMap<String, Arc<adaptive::Meter>>,
     url_cc: DashMap<String, Arc<url_cc::Policies>>,
+    random_paths: DashMap<String, Arc<random_path::Guard>>,
     pub assets: assets::Assets,
     hello: DashMap<String, Arc<arc_swap::ArcSwapOption<[u8; 32]>>>,
     /// Dynamically blocked IPs: key = "site_id:ip"
@@ -361,6 +363,7 @@ impl RuleCache {
             inner: ArcSwap::new(Arc::new(CachedRules::default())),
             adaptive: DashMap::new(),
             url_cc: DashMap::new(),
+            random_paths: DashMap::new(),
             assets: assets::Assets::default(),
             hello: DashMap::new(),
             blocked_ips: DashMap::new(),
@@ -394,6 +397,7 @@ impl RuleCache {
         // Quotas persisted with the rules take effect before the first push
         // from the control plane arrives.
         cache.load_baselines();
+        cache.refresh_random_paths();
         cache.load_assets();
         cache.apply_cache_quotas();
 
