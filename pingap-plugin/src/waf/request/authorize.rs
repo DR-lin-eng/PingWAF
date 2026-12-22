@@ -10,6 +10,7 @@ impl Request<'_> {
         &self,
         denial: &Denial,
         category: &str,
+        kind: ChallengeKind,
     ) -> Option<RequestPluginResult> {
         if self.observe {
             let action = if denial.challenge {
@@ -38,6 +39,7 @@ impl Request<'_> {
             self.plugin.mint_fallback,
             self.skips("challenge"),
             category,
+            kind,
         );
         matches!(result, RequestPluginResult::Respond(_)).then_some(result)
     }
@@ -93,7 +95,8 @@ impl Request<'_> {
             )
         };
         if let Some(denial) = access.denial().filter(|d| !d.basic_auth)
-            && let Some(result) = self.apply_denial(denial, "ip_geo")
+            && let Some(result) =
+                self.apply_denial(denial, "ip_geo", ChallengeKind::Js)
         {
             return Some(result);
         }

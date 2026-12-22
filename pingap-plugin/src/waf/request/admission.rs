@@ -26,7 +26,9 @@ impl Request<'_> {
                     "ai_bot",
                 ),
                 AiAction::Block => {
-                    if let Some(result) = self.apply_denial(&denial, "ai_bot") {
+                    if let Some(result) =
+                        self.apply_denial(&denial, "ai_bot", ChallengeKind::Js)
+                    {
                         return Some(result);
                     }
                 },
@@ -75,7 +77,17 @@ impl Request<'_> {
                     if d.challenge
                         && (signals.cleared || self.skips("challenge")) => {},
                 BotDecision::Deny(d) => {
-                    if let Some(result) = self.apply_denial(&d, "bot") {
+                    let kind = if d.rule_id == "bot_js"
+                        && crate::challenge::forwarded_visitor(
+                            session,
+                            &site.proxy_trust,
+                            &self.data.client_ip,
+                        ) {
+                        ChallengeKind::ProxiedBot
+                    } else {
+                        ChallengeKind::Js
+                    };
+                    if let Some(result) = self.apply_denial(&d, "bot", kind) {
                         return Some(result);
                     }
                 },

@@ -8,6 +8,7 @@ fn pending_for_context() -> PendingChallenge {
         difficulty: 20,
         client_ip: "203.0.113.10".to_string(),
         user_agent: "TestBrowser/1.0".to_string(),
+        retry: None,
         created_at: now_secs(),
         bytes: 0,
     }
@@ -36,38 +37,27 @@ fn fingerprint_json(user_agent: &str) -> String {
 fn challenge_submission_is_bound_to_request_context() {
     let pending = pending_for_context();
     let ok = fingerprint_json("TestBrowser/1.0");
+    assert!(pending.original_address("203.0.113.10"));
+    assert!(!pending.original_address("198.51.100.7"));
     assert!(
-        ChallengePlugin::pending_matches_request(
+        ChallengePlugin::pending_matches_browser(
             &pending,
-            "203.0.113.10",
             "TestBrowser/1.0",
             &ok
         )
         .is_ok()
     );
-
     assert!(
-        ChallengePlugin::pending_matches_request(
+        ChallengePlugin::pending_matches_browser(
             &pending,
-            "198.51.100.7",
-            "TestBrowser/1.0",
-            &ok
-        )
-        .is_err()
-    );
-    assert!(
-        ChallengePlugin::pending_matches_request(
-            &pending,
-            "203.0.113.10",
             "OtherBrowser/1.0",
             &ok
         )
         .is_err()
     );
     assert!(
-        ChallengePlugin::pending_matches_request(
+        ChallengePlugin::pending_matches_browser(
             &pending,
-            "203.0.113.10",
             "TestBrowser/1.0",
             &fingerprint_json("OtherBrowser/1.0")
         )
@@ -87,6 +77,7 @@ fn pending_challenge_rejects_oversized_original_urls() {
         "203.0.113.10",
         "test-agent",
         20,
+        ChallengeKind::Js,
     );
     let pending = peek_pending(&request_id).expect("pending entry");
     assert_eq!("/", pending.original_url);

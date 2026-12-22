@@ -22,9 +22,18 @@ pub(crate) struct PendingChallenge {
     /// Request User-Agent observed when the challenge was issued. The
     /// submitted fingerprint UA must match this and the live request.
     pub user_agent: String,
+    /// A second proof shares this slot, expiry and single-use consumption.
+    /// It can never replace the original visitor's binding.
+    pub(super) retry: Option<OnceLock<Option<retry::AddressProof>>>,
     pub created_at: i64,
     /// Approximate heap size, used by the process-wide byte budget.
     pub(super) bytes: usize,
+}
+
+impl PendingChallenge {
+    pub(super) fn original_address(&self, ip: &str) -> bool {
+        self.client_ip.is_empty() || self.client_ip == ip
+    }
 }
 
 /// Process-wide map of outstanding challenges, keyed by request id. Shared by
@@ -108,6 +117,7 @@ pub(crate) fn store_pending(
     client_ip: &str,
     user_agent: &str,
     difficulty: u32,
+    kind: ChallengeKind,
 ) -> Option<String> {
     use std::sync::atomic::Ordering::Relaxed;
     let now = now_secs();
@@ -128,6 +138,7 @@ pub(crate) fn store_pending(
         difficulty,
         client_ip: client_ip.to_string(),
         user_agent: user_agent.to_string(),
+        retry: (kind == ChallengeKind::ProxiedBot).then(OnceLock::new),
         created_at: now,
         bytes: 0,
     };
@@ -195,8 +206,16 @@ mod tests {
     fn stale_removal_cannot_consume_a_new_challenge_with_the_same_id() {
         let id = generate_request_id();
         let create = || {
-            store_pending(&id, "app.example", "/", "192.0.2.20", "demo", 5)
-                .unwrap();
+            store_pending(
+                &id,
+                "app.example",
+                "/",
+                "192.0.2.20",
+                "demo",
+                5,
+                ChallengeKind::Js,
+            )
+            .unwrap();
             peek_pending(&id).unwrap()
         };
         let first = create();

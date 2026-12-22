@@ -2228,6 +2228,10 @@ In **Sites → Bot protection**, enable the detectors independently. Choose log 
 | TLS | Direct OpenSSL ClientHello cipher IDs, in order without GREASE or SCSV, hashed with SHA-256. Compares configured digests and a known generic library profile claiming a browser UA. Trusted proxy sites, plaintext, Rustls and missing samples skip this signal. |
 | Behavior | Per-site and per-address bursts and repeated visits to one method/path in bounded ten-second windows |
 
+**Troubleshooting a Bot JS 403.** Look up the page's request ID in access logs and compare the document with `POST /_pingwaf/challenge/verify`. Switching CDN peers alone does not require a second proof. If a trusted proxy reports a different visitor address, the first proof cannot grant clearance. An eligible browser receives a 403 with `client_address_changed` and solves one fresh challenge in the same page. A successful retry returns 200. Both proofs share the original expiry and only one can succeed.
+
+If verification still fails, check the immediate peer ranges and the visitor header on both requests under **Basic → Trusted Proxy**. Keep the page and verification endpoint on the same network exit when using split routing. Address-change verification logs include metadata such as the request ID, client IP and status. They omit request and response headers and bodies.
+
 Use **Reporting node exceptions** with an exact method, path and source network, for example `POST`, `/api/node/report` and `192.0.2.10/32`. Confirm the client address in access logs and configure trusted proxy ranges first. This skips only Bot unless **Skip CC too** is checked. That option works independently of the Bot master switch and covers fixed, adaptive and URL CC. IP bans, access control, authentication, AI crawler policy, explicit rate rules and WAF still run. Keep authenticating the node at the origin. The query string is ignored.
 
 ## Subscriptions and data files

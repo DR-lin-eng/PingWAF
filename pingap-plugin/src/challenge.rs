@@ -29,6 +29,7 @@ pub(crate) use delivery::{is_document, json_limit, waiting_response};
 mod pages;
 mod pending;
 mod render;
+mod retry;
 mod site;
 mod verify;
 
@@ -78,6 +79,7 @@ use pingwaf_challenge::{
     VerifyResult, generate_request_id,
 };
 use render::*;
+pub(crate) use retry::forwarded_visitor;
 pub(crate) use site::resolve_cookie_secret;
 use site::*;
 use std::borrow::Cow;
@@ -115,6 +117,8 @@ fn now_secs() -> i64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChallengeKind {
     Js,
+    /// A bot_js navigation with an address supplied by a trusted proxy.
+    ProxiedBot,
     Managed,
     Interactive,
 }

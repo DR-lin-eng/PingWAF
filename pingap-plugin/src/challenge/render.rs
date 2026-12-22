@@ -115,6 +115,7 @@ pub(crate) fn build_challenge_response(
         client_ip,
         user_agent,
         difficulty,
+        kind,
     ) else {
         return rate_limit_page(request_id, "verification queue busy", 5);
     };
@@ -129,7 +130,9 @@ pub(crate) fn build_challenge_response(
     let body = challenge_page_template(site_id)
         .and_then(|template| render_challenge_template(&template, &params))
         .unwrap_or_else(|| match kind {
-            ChallengeKind::Js => generate_js_challenge_html(&params),
+            ChallengeKind::Js | ChallengeKind::ProxiedBot => {
+                generate_js_challenge_html(&params)
+            },
             ChallengeKind::Managed => generate_managed_challenge_html(&params),
             ChallengeKind::Interactive => {
                 generate_interactive_challenge_html(&params)

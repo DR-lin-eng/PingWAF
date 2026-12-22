@@ -636,12 +636,14 @@ pub(crate) fn emit_challenge_access(
             return;
         }
     }
+    // An address change produces two POSTs under the page's request ID.
+    // Correlate their addresses and statuses without retaining the proof,
+    // fingerprint, redirect, cookies or the replacement nonce.
+    let metadata_only = verify || ctx.state.llm_gateway;
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut user_agent = String::new();
     let mut referer = String::new();
-    for (name, value) in
-        req_header.headers.iter().filter(|_| !ctx.state.llm_gateway)
-    {
+    for (name, value) in req_header.headers.iter().filter(|_| !metadata_only) {
         let Ok(v) = value.to_str() else {
             continue;
         };
@@ -673,7 +675,7 @@ pub(crate) fn emit_challenge_access(
         protocol: protocol.to_string(),
         host: get_host(req_header).unwrap_or_default(),
         path: req_header.uri.path().to_string(),
-        query: if ctx.state.llm_gateway {
+        query: if metadata_only {
             String::new()
         } else {
             req_header.uri.query().unwrap_or_default().to_string()
@@ -703,11 +705,7 @@ pub(crate) fn emit_challenge_access(
         request_body: None,
         request_body_size: 0,
         request_body_truncated: false,
-        body_limit: if ctx.state.llm_gateway {
-            0
-        } else {
-            log_body_limit()
-        },
+        body_limit: if metadata_only { 0 } else { log_body_limit() },
         body_charge: BodyCharge::new(&PENDING_BODIES),
         response: None,
         waf_triggered: false,
@@ -717,11 +715,13 @@ pub(crate) fn emit_challenge_access(
         path_bypasses_rate_limit: false,
         start: Instant::now(),
     };
-    let limit = pending.body_limit;
-    emit_access(
-        &agent,
-        &request_id,
-        pending,
-        ResponseFacts::from_generated(response, limit),
-    );
+    let facts = if verify {
+        let mut facts =
+            ResponseFacts::generated(response.status.as_u16().into());
+        facts.body_size = response.body.len() as u64;
+        facts
+    } else {
+        ResponseFacts::from_generated(response, pending.body_limit)
+    };
+    emit_access(&agent, &request_id, pending, facts);
 }

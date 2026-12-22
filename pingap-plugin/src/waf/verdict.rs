@@ -33,6 +33,7 @@ impl WafPlugin {
         mint_fallback: ChallengeLimits,
         skip_challenge: bool,
         event_type: &str,
+        kind: ChallengeKind,
     ) -> RequestPluginResult {
         if denial.challenge
             && (skip_challenge
@@ -77,7 +78,7 @@ impl WafPlugin {
                 // The WAF keeps no per-IP request window, so this mint
                 // carries failure pressure only.
                 request_rate: 0,
-                kind: ChallengeKind::Js,
+                kind,
                 fallback: mint_fallback,
                 fallback_rate_threshold: u32::MAX,
             });

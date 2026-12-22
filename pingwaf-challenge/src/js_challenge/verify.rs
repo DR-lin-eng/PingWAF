@@ -109,7 +109,7 @@ fn has_leading_zero_bits(hash: &[u8], bits: u32) -> bool {
 /// Returns true if `submitted_at` is within `max_age_secs` of now.
 pub fn verify_timestamp(submitted_at: i64, max_age_secs: i64) -> bool {
     let now = chrono::Utc::now().timestamp();
-    let age = now - submitted_at;
+    let age = now.saturating_sub(submitted_at);
     // Allow some clock skew (5 seconds in the future)
     age >= -5 && age <= max_age_secs
 }
@@ -262,6 +262,7 @@ mod tests {
     fn test_verify_timestamp_expired() {
         let old = chrono::Utc::now().timestamp() - 600;
         assert!(!verify_timestamp(old, 300));
+        assert!(!verify_timestamp(i64::MIN, 300));
     }
 
     #[test]

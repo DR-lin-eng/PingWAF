@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Exercise a locally built Linux binary against a disposable PostgreSQL.
 # Optional PINGWAF_BASE_BIN exercises upgrade, downgrade and re-apply.
-# PINGWAF_SMOKE_SUITE=llm-h2 additionally needs a Node client container
-# and runs separately from the default HTTP/1.1 suites.
+# llm-h2 and bot use a Node client container on the private test network.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 bin="${PINGWAF_BIN:-target/release/pingwaf}"
@@ -44,20 +43,31 @@ case "${PINGWAF_SMOKE_SUITE:-all}" in
     http) docker exec "$app" python3 -Bu http_defense.py ;;
     random-path) docker exec "$app" python3 -Bu random_path.py ;;
     llm) docker exec "$app" python3 -Bu llm_gateway.py ;;
-    llm-h2)
-        docker exec -d "$app" sh -ec 'python3 -Bu llm_h2.py >/tmp/h2.log 2>&1 || touch h2-failed'
-        docker exec "$app" sh -ec '
+    llm-h2|bot)
+        suite=llm_h2
+        marker=h2
+        if [[ "$PINGWAF_SMOKE_SUITE" = bot ]]; then
+            suite=bot
+            marker=bot
+        fi
+        docker exec -d "$app" sh -ec 'python3 -Bu "$1.py" >/tmp/client.log 2>&1 && touch "$2-ok" || touch "$2-failed"' sh "$suite" "$marker"
+        wait_for_fixture() {
+            docker exec "$app" sh -ec '
             for i in $(seq 1 90); do
-                if test -f h2-ready; then exit 0; fi
-                if test -f h2-failed; then break; fi
+                if test -f "$1-$2"; then exit 0; fi
+                if test -f "$1-failed"; then break; fi
                 sleep 1
             done
-            tail -20 /tmp/h2.log
-            exit 1'
-        COPYFILE_DISABLE=1 tar --format=ustar -cf - -C scripts/cc-smoke llm_h2.mjs zstd.mjs | \
+            tail -20 /tmp/client.log
+            exit 1' sh "$marker" "$1"
+        }
+        wait_for_fixture ready
+        COPYFILE_DISABLE=1 tar --format=ustar -cf - -C scripts/cc-smoke "$suite.mjs" zstd.mjs | \
             docker run --rm -i --network "container:$app" --cpus 0.5 --memory 320m --pids-limit 64 \
-                -w /checks node:26.14.0-bookworm-slim sh -ec 'tar -xf - && node llm_h2.mjs'
-        docker exec "$app" touch h2-done
+                -w /checks node:26.14.0-bookworm-slim sh -ec 'tar -xf - && node "$1.mjs"' sh "$suite"
+        docker exec "$app" touch "$marker-done"
+        wait_for_fixture ok
+        docker exec "$app" cat /tmp/client.log
         ;;
-    *) echo "Expected PINGWAF_SMOKE_SUITE=all, core, http, random-path, llm or llm-h2" >&2; exit 2 ;;
+    *) echo "Expected PINGWAF_SMOKE_SUITE=all, core, http, random-path, bot, llm or llm-h2" >&2; exit 2 ;;
 esac

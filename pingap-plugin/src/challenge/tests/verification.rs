@@ -129,6 +129,62 @@ impl Drop for GuardTablesReset {
     }
 }
 
+#[tokio::test]
+async fn address_retry_requires_valid_work_and_spends_the_new_addresses_budget()
+{
+    let config = site_challenge_config(1, 60, 4, 8);
+    let (_guard, _agent, _dir) = install_challenge_agent(Some(config)).await;
+    let _reset = GuardTablesReset;
+    let host = "example.com";
+    let first = "2001:db8::42";
+    let second = "192.0.2.42";
+    let limits = ChallengeLimits::standalone(4, 8, 1, 60);
+    let key = guard_key(host, second);
+    note_verification(&key, limits.adaptive, false, now_secs());
+    for (kind, status) in [
+        (ChallengeKind::Js, None),
+        (ChallengeKind::ProxiedBot, Some(403)),
+        (ChallengeKind::ProxiedBot, Some(429)),
+    ] {
+        let id = generate_request_id();
+        let nonce =
+            store_pending(&id, host, "/", first, "browser", 4, kind).unwrap();
+        let pending = peek_pending(&id).unwrap();
+        let mut submission = ChallengeSubmission {
+            request_id: id.clone(),
+            challenge_nonce: nonce.clone(),
+            fingerprint_json: "test-fingerprint".into(),
+            site_id: host.into(),
+            solution: unsolved(&nonce, 4),
+            timestamp: now_secs(),
+        };
+        let offer = |s: &ChallengeSubmission| {
+            pending.offer_address_retry(s, second, limits, 300)
+        };
+        assert!(offer(&submission).is_none());
+        submission.solution = solve(&nonce, 4);
+        let response = offer(&submission);
+        assert_eq!(response.as_ref().map(|r| r.status.as_u16()), status);
+        if let Some(response) = response {
+            assert!(header_value(&response, "set-cookie").is_none());
+        }
+        if status == Some(403) {
+            let proof = pending.address_proof().unwrap();
+            assert_eq!(
+                proof.proof().1,
+                5,
+                "use the new address's adaptive difficulty"
+            );
+            assert!(proof.issued_to(second));
+            assert!(!proof.issued_to(first));
+        } else {
+            assert!(pending.address_proof().is_none());
+        }
+        assert!(offer(&submission).is_none());
+        assert!(consume_pending(&id, &pending), "the original slot survives");
+    }
+}
+
 /// A client above the site's issuance limit gets an explicit 429 (a
 /// challenge it cannot complete would just loop), stamped as mitigated.
 #[tokio::test]

@@ -327,7 +327,8 @@ h1{{font-size:20px;font-weight:600;margin-bottom:12px;color:var(--text)}}
 
   var solution = null;
   var fingerprint = null;
-  var submitting = false;
+  var submittedNonce = null;
+  var retried = false;
   var startTime = Date.now();
 
   function showStatus(msg, type) {{
@@ -367,7 +368,7 @@ h1{{font-size:20px;font-weight:600;margin-bottom:12px;color:var(--text)}}
 
   // Submit the solution to the server
   function submitSolution() {{
-    if (submitting) return;
+    if (submittedNonce === CONFIG.nonce) return;
     if (!solution) {{
       // The countdown is cosmetic; keep waiting for the proof instead of
       // turning a slow device into a hard failure.
@@ -380,12 +381,13 @@ h1{{font-size:20px;font-weight:600;margin-bottom:12px;color:var(--text)}}
       return;
     }}
 
-    submitting = true;
+    submittedNonce = CONFIG.nonce;
     updateProgress(90);
     showStatus('Verifying solution…', '');
 
     var payload = {{
       request_id: CONFIG.requestId,
+      challenge_nonce: CONFIG.nonce,
       solution: solution,
       fingerprint_json: fingerprint || '{{}}',
       timestamp: Math.floor(Date.now() / 1000)
@@ -396,21 +398,36 @@ h1{{font-size:20px;font-weight:600;margin-bottom:12px;color:var(--text)}}
     xhr.setRequestHeader('Content-Type', 'application/json');
     xhr.onreadystatechange = function() {{
       if (xhr.readyState !== 4) return;
-      if (xhr.status === 200) {{
+      xhr.onreadystatechange = null;
+      var result = null;
+      try {{ result = JSON.parse(xhr.responseText); }} catch (e) {{}}
+      if (xhr.status === 200 && result && result.ok === true &&
+          typeof result.redirect === 'string' && /^\/(?![\/\\])/.test(result.redirect)) {{
         updateProgress(100);
         showStatus('Verification successful! Redirecting…', 'success');
         elements.title.textContent = 'Verified!';
         elements.spinnerWrap.style.display = 'none';
-        var target = CONFIG.originalUrl;
-        try {{
-          var result = JSON.parse(xhr.responseText || '{{}}');
-          if (result && result.redirect) target = result.redirect;
-        }} catch (e) {{}}
         setTimeout(function() {{
-          window.location.href = target;
+          window.location.href = result.redirect;
         }}, 500);
+      }} else if (xhr.status === 403 && !retried && result &&
+                 result.error === 'client_address_changed' && result.request_id === CONFIG.requestId &&
+                 typeof result.nonce === 'string' && /^[0-9a-f]{{32}}$/.test(result.nonce) &&
+                 result.nonce !== CONFIG.nonce && Number.isInteger(result.difficulty) &&
+                 result.difficulty >= CONFIG.difficulty && result.difficulty <= {max_difficulty}) {{
+        // The previous proof was refused. Solve the new one in this page
+        // without reloading the original request or repeating its body.
+        retried = true;
+        CONFIG.nonce = result.nonce;
+        CONFIG.difficulty = result.difficulty;
+        solution = null;
+        elements.countdown.textContent = '…';
+        showStatus('Network changed. Verifying your browser again…', '');
+        computeProofOfWork(submitSolution);
       }} else {{
-        showStatus('Verification failed. Please refresh and try again.', 'error');
+        showStatus(retried && xhr.status === 403
+          ? 'Verification failed. Keep your connection stable and refresh.'
+          : 'Verification failed. Please refresh and try again.', 'error');
         elements.title.textContent = 'Verification Failed';
       }}
     }};
@@ -471,7 +488,8 @@ h1{{font-size:20px;font-weight:600;margin-bottom:12px;color:var(--text)}}
 </div>
 </noscript>
 </body>
-</html>"##
+</html>"##,
+        max_difficulty = crate::MAX_DIFFICULTY,
     );
     default_html
 }
@@ -624,7 +642,14 @@ mod tests {
         assert!(html.contains("Ray ID: ray-42&lt;&amp;&gt;"));
         let scripts = challenge_scripts(&params);
         assert_eq!(scripts.matches("submitSolution();").count(), 1);
-        assert_eq!(scripts.matches("submitting = false;").count(), 1);
+        assert_eq!(
+            scripts.matches("submittedNonce = CONFIG.nonce;").count(),
+            1
+        );
+        assert!(
+            scripts.contains("if (submittedNonce === CONFIG.nonce) return;")
+        );
+        assert!(scripts.contains("xhr.status === 403 && !retried"));
         assert!(scripts.contains("Still verifying your browser"));
     }
 

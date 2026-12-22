@@ -6,8 +6,10 @@ use pingwaf_agent::cache::DefenseSignal;
 /// A stale or foreign challenge is not evidence against its owner.
 /// Do not charge duplicate failures racing a successful consumption.
 fn failed_attempt(id: &str, pending: &Arc<PendingChallenge>, ip: &str) {
-    if !pending.client_ip.is_empty()
-        && pending.client_ip == ip
+    if ((!pending.client_ip.is_empty() && pending.client_ip == ip)
+        || pending
+            .address_proof()
+            .is_some_and(|proof| proof.issued_to(ip)))
         && peek_pending(id)
             .is_some_and(|current| Arc::ptr_eq(&current, pending))
     {
@@ -60,22 +62,13 @@ pub(super) fn safe_redirect_target(url: &str) -> &str {
 }
 
 impl ChallengePlugin {
-    /// Bind a submission to the context that requested the challenge.
-    ///
-    /// The nonce/PoW alone only proves that *someone* spent the work. Without
-    /// this check, a page fetched from one address could be solved on another
-    /// machine and submitted with a fabricated `fingerprint_json`. The live
-    /// request IP/User-Agent and the fingerprint UA must all agree with what
-    /// the edge observed when it issued the challenge.
-    pub(super) fn pending_matches_request(
+    /// Every proof must match both User-Agents. Address binding is checked
+    /// separately, against the address that received that particular nonce.
+    pub(super) fn pending_matches_browser(
         pending: &PendingChallenge,
-        client_ip: &str,
         user_agent: &str,
         fingerprint_json: &str,
     ) -> Result<(), &'static str> {
-        if !pending.client_ip.is_empty() && pending.client_ip != client_ip {
-            return Err("challenge was issued to a different client address");
-        }
         if !pending.user_agent.is_empty() && pending.user_agent != user_agent {
             return Err("challenge was issued to a different User-Agent");
         }
@@ -143,10 +136,7 @@ impl ChallengePlugin {
             .and_then(|v| v.as_str())
             .unwrap_or("{}")
             .to_string();
-        let timestamp = value
-            .get("timestamp")
-            .and_then(|v| v.as_i64())
-            .unwrap_or_else(now_secs);
+        let timestamp = value.get("timestamp").and_then(|v| v.as_i64());
         // The submission names the challenge it answers; carry it on the
         // request context so an edge-generated answer (the over-limit 429)
         // can be written to the access log under the same id the page shows.
@@ -176,8 +166,9 @@ impl ChallengePlugin {
 
         // Resolve the same trusted client address the challenge issuance
         // used, then bind the submission to it and to the live User-Agent.
-        if let Some(trust) = site_proxy_trust(&pending.site_id)
-            && let Some(ip) = resolve_client_ip_with_trust(session, &trust)
+        let trust = site_proxy_trust(&pending.site_id);
+        if let Some(trust) = &trust
+            && let Some(ip) = resolve_client_ip_with_trust(session, trust)
         {
             ctx.conn.client_ip = Some(ip);
         }
@@ -227,9 +218,8 @@ impl ChallengePlugin {
             return Ok(RequestPluginResult::Respond(response));
         }
 
-        if let Err(reason) = Self::pending_matches_request(
+        if let Err(reason) = Self::pending_matches_browser(
             &pending,
-            &actual_ip,
             actual_user_agent,
             &fingerprint_json,
         ) {
@@ -246,14 +236,85 @@ impl ChallengePlugin {
             )));
         }
 
-        let submission = ChallengeSubmission {
+        let mut submission = ChallengeSubmission {
             request_id: request_id.clone(),
             challenge_nonce: pending.nonce.clone(),
             solution,
             fingerprint_json,
-            timestamp,
+            timestamp: timestamp.unwrap_or(now),
             site_id: pending.site_id.clone(),
         };
+        let echoed = value.get("challenge_nonce").and_then(|n| n.as_str());
+        let mut difficulty = pending.difficulty;
+        if !pending.original_address(&actual_ip) {
+            let forwarded = trust.as_ref().is_some_and(|policy| {
+                forwarded_visitor(session, policy, &actual_ip)
+            });
+            // The WAF's normal admission chain doesn't run for the verify
+            // endpoint. Never offer work to a newly banned address.
+            let eligible = forwarded
+                && timestamp.is_some()
+                && pending.retry.is_some()
+                && PingWafAgent::instance().is_some_and(|agent| {
+                    agent.get_rules_for_domain(&pending.site_id).is_some_and(
+                        |site| {
+                            !site.is_paused()
+                                && !agent
+                                    .is_ip_blocked(&site.site_id, &actual_ip)
+                        },
+                    )
+                });
+            let retry = pending.address_proof().filter(|proof| {
+                eligible
+                    && proof.matches(
+                        &actual_ip,
+                        echoed,
+                        &submission.fingerprint_json,
+                    )
+            });
+            let Some(retry) = retry else {
+                let response = if eligible
+                    && echoed == Some(pending.nonce.as_str())
+                    && let Some(res) = pending.offer_address_retry(
+                        &submission,
+                        &actual_ip,
+                        limits,
+                        engine.config().submission_max_age_secs,
+                    ) {
+                    res
+                } else {
+                    note_verification(&guard_key, limits.adaptive, false, now);
+                    block_page(
+                        &request_id,
+                        "challenge was issued to a different client address",
+                    )
+                };
+                warn!(
+                    request_id = %request_id,
+                    issued_ipv6 = pending.client_ip.contains(':'),
+                    submitted_ipv6 = actual_ip.contains(':'),
+                    forwarded,
+                    retry_available = pending.address_proof().is_some(),
+                    "challenge client address changed"
+                );
+                crate::waf::emit_challenge_access(
+                    session,
+                    ctx,
+                    &pending.site_id,
+                    &actual_ip,
+                    &response,
+                );
+                return Ok(RequestPluginResult::Respond(response));
+            };
+            (submission.challenge_nonce, difficulty) = retry.proof();
+        } else if echoed.is_some_and(|nonce| nonce != pending.nonce) {
+            note_verification(&guard_key, limits.adaptive, false, now);
+            failed_attempt(&request_id, &pending, &actual_ip);
+            return Ok(RequestPluginResult::Respond(block_page(
+                &request_id,
+                "challenge nonce does not match the issued challenge",
+            )));
+        }
 
         // Verify with the same per-site engine that issued the challenge.
         // Using the static plugin engine here silently ignored site-level
@@ -266,7 +327,7 @@ impl ChallengePlugin {
             // The difficulty recorded when this challenge was issued — not
             // the site's current setting, which adaptive pressure may have
             // changed since.
-            pending.difficulty,
+            difficulty,
         );
         match result {
             VerifyResult::Success {
@@ -322,7 +383,17 @@ impl ChallengePlugin {
                 if let Ok(hv) = HeaderValue::from_str(&set_cookie) {
                     builder = builder.header((header::SET_COOKIE, hv));
                 }
-                Ok(RequestPluginResult::Respond(builder.no_store().finish()))
+                let response = builder.no_store().finish();
+                if !pending.original_address(&actual_ip) {
+                    crate::waf::emit_challenge_access(
+                        session,
+                        ctx,
+                        &pending.site_id,
+                        &actual_ip,
+                        &response,
+                    );
+                }
+                Ok(RequestPluginResult::Respond(response))
             },
             VerifyResult::Failed { reason } => {
                 note_verification(&guard_key, limits.adaptive, false, now);

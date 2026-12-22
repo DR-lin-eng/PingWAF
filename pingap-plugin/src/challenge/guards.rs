@@ -210,51 +210,10 @@ impl MintOutcome {
 /// still mints, without a budget entry, because locking every new visitor out
 /// after an attacker fills the table would turn a burst guard into an outage.
 pub(crate) fn mint_challenge(request: MintRequest<'_>) -> MintOutcome {
-    let (limits, rate_threshold) = site_mint_config(request.site_id)
-        .unwrap_or((request.fallback, request.fallback_rate_threshold));
-    let key = guard_key(request.site_id, request.client_ip);
-    let now = now_secs();
-    match ISSUE_LIMITER.allow(&key, limits.issue_limit, now) {
-        LimitDecision::Deny => {
-            warn!(
-                request_id = %request.request_id,
-                site = %request.site_id,
-                "challenge issuance rate limit exceeded"
-            );
-            let duration = crate::waf::challenge_signal(
-                request.site_id,
-                request.client_ip,
-                request.request_id,
-                request.original_url,
-                request.method,
-                DefenseSignal::IssueLimited,
-                429,
-            );
-            return MintOutcome::RateLimited(rate_limit_page(
-                request.request_id,
-                "too many challenges issued to this client; retry shortly",
-                duration.map(u64::from).unwrap_or(LIMIT_WINDOW_SECS as u64),
-            ));
-        },
-        LimitDecision::Saturated => {
-            // Table full of other clients: mint without counting rather than
-            // refuse a legitimate visitor. Logged at debug so a many-source
-            // flood cannot turn this into a log amplifier.
-            debug!(
-                site = %request.site_id,
-                "challenge issuance table saturated; issuing without a budget entry"
-            );
-        },
-        LimitDecision::Allow => {},
-    }
-
-    sweep_pressure(now);
-    let difficulty = limits.adaptive.difficulty(
-        pressure_state(&key),
-        now,
-        request.request_rate,
-        rate_threshold,
-    );
+    let difficulty = match issue_difficulty(&request) {
+        Ok(difficulty) => difficulty,
+        Err(response) => return MintOutcome::RateLimited(response),
+    };
     let response = build_challenge_response(
         request.request_id,
         request.original_url,
@@ -287,6 +246,58 @@ pub(crate) fn mint_challenge(request: MintRequest<'_>) -> MintOutcome {
     } else {
         MintOutcome::Challenge(response)
     }
+}
+
+/// The initial page and a change of address spend the destination's
+/// issuance budget and use its adaptive pressure.
+pub(super) fn issue_difficulty(
+    request: &MintRequest<'_>,
+) -> Result<u32, HttpResponse> {
+    let (limits, rate_threshold) = site_mint_config(request.site_id)
+        .unwrap_or((request.fallback, request.fallback_rate_threshold));
+    let key = guard_key(request.site_id, request.client_ip);
+    let now = now_secs();
+    match ISSUE_LIMITER.allow(&key, limits.issue_limit, now) {
+        LimitDecision::Deny => {
+            warn!(
+                request_id = %request.request_id,
+                site = %request.site_id,
+                "challenge issuance rate limit exceeded"
+            );
+            let duration = crate::waf::challenge_signal(
+                request.site_id,
+                request.client_ip,
+                request.request_id,
+                request.original_url,
+                request.method,
+                DefenseSignal::IssueLimited,
+                429,
+            );
+            return Err(rate_limit_page(
+                request.request_id,
+                "too many challenges issued to this client; retry shortly",
+                duration.map(u64::from).unwrap_or(LIMIT_WINDOW_SECS as u64),
+            ));
+        },
+        LimitDecision::Saturated => {
+            // Table full of other clients: mint without counting rather than
+            // refuse a legitimate visitor. Logged at debug so a many-source
+            // flood cannot turn this into a log amplifier.
+            debug!(
+                site = %request.site_id,
+                "challenge issuance table saturated; issuing without a budget entry"
+            );
+        },
+        LimitDecision::Allow => {},
+    }
+
+    sweep_pressure(now);
+    Ok(limits.adaptive.difficulty(
+        pressure_state(&key),
+        now,
+        request.request_rate,
+        rate_threshold,
+    ))
 }
 
 /// Resolves a site's guards from its cached challenge configuration.

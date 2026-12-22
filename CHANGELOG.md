@@ -28,7 +28,7 @@ verbatim for reference and attribution, and is not maintained here.
 
 ### Fixed
 
-- Submit a browser challenge once per page even when a rejection arrives before the countdown ends. A single failed navigation no longer spends two failed-verification slots.
+- Submit each browser proof once, even when a rejection arrives before the countdown ends. A Bot JS page behind a trusted proxy can solve one fresh challenge if the visitor address changes. Both proofs share the original expiry and only one can issue a clearance.
 - Preserve primary names, aliases, proxy trust, forwarding and pause state across rule-only updates.
 - Finish origin timing before response plugins read it, so CC detection receives actual latency. Adapt traffic geography and ASN rankings to the available panel width.
 - Dynamic IP bans now page through large reports, count matching CIDR events and reflect the last expiry across edges. Active streams refresh site visibility after configuration changes.

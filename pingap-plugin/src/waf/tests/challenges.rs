@@ -22,6 +22,7 @@ fn challenge_layer_suppresses_a_policy_challenge() {
         test_mint_fallback(4),
         true,
         "ip_geo",
+        ChallengeKind::Js,
     );
     assert!(matches!(skipped, RequestPluginResult::Continue));
 
@@ -38,6 +39,7 @@ fn challenge_layer_suppresses_a_policy_challenge() {
         test_mint_fallback(4),
         false,
         "ip_geo",
+        ChallengeKind::Js,
     );
     assert!(matches!(served, RequestPluginResult::Respond(_)));
 
@@ -58,6 +60,7 @@ fn challenge_layer_suppresses_a_policy_challenge() {
         test_mint_fallback(4),
         true,
         "ip_geo",
+        ChallengeKind::Js,
     );
     assert!(matches!(blocked, RequestPluginResult::Respond(_)));
 }
@@ -110,6 +113,7 @@ async fn waf_challenge_verdicts_share_the_site_difficulty_and_budget() {
         fallback,
         false,
         "ip_geo",
+        ChallengeKind::Js,
     );
     let RequestPluginResult::Respond(resp) = first else {
         panic!("a challenge denial must answer");
@@ -142,6 +146,7 @@ async fn waf_challenge_verdicts_share_the_site_difficulty_and_budget() {
         fallback,
         false,
         "ip_geo",
+        ChallengeKind::Js,
     );
     let RequestPluginResult::Respond(resp) = second else {
         panic!("over the budget the WAF must answer");
