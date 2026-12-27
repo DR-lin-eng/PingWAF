@@ -25,6 +25,8 @@
 
 mod confirm;
 pub(crate) use confirm::{confirm_address, is_confirmation};
+mod document;
+pub(crate) use document::confirm_document;
 mod delivery;
 mod guards;
 pub(crate) use delivery::{is_document, json_limit, waiting_response};

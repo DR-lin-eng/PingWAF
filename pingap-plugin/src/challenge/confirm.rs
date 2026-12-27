@@ -17,6 +17,7 @@ const LIFETIME: Duration = Duration::from_secs(30);
 #[derive(Clone)]
 pub(super) struct Confirmation {
     ticket: Uuid,
+    pub(super) document_ticket: OnceLock<Uuid>,
     created: Instant,
     proof: CheckedProof,
     engine: Weak<ChallengeEngine>,
@@ -109,6 +110,7 @@ impl PendingChallenge {
         let ticket = Uuid::new_v4();
         slot.set(Some(retry::Recovery::Confirm(Confirmation {
             ticket,
+            document_ticket: OnceLock::new(),
             created: Instant::now(),
             proof,
             engine: Arc::downgrade(engine),
@@ -156,8 +158,23 @@ fn confirm(
         return None;
     }
     let mut fields = req.headers.get_all(HEADER).iter();
-    let (ticket, id) = fields.next()?.to_str().ok()?.split_once('.')?;
-    if fields.next().is_some() || ticket.len() != 32 || id.len() > MAX_ID_LEN {
+    let token = fields.next()?.to_str().ok()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    redeem(session, ctx, now, token, false)
+}
+
+pub(super) fn redeem(
+    session: &Session,
+    ctx: &mut Ctx,
+    now: Instant,
+    token: &str,
+    navigation: bool,
+) -> Option<HttpResponse> {
+    let req = session.req_header();
+    let (ticket, id) = token.split_once('.')?;
+    if ticket.len() != 32 || id.len() > MAX_ID_LEN {
         return None;
     }
     let pending = peek_pending(id)?;
@@ -166,10 +183,19 @@ fn confirm(
     else {
         return None;
     };
-    if now.saturating_duration_since(claim.created) >= LIFETIME
+    let expected = if navigation {
+        if !document::matches_document(session, &pending) {
+            return None;
+        }
+        claim.document_ticket.get()?
+    } else {
+        &claim.ticket
+    };
+    let age = now.saturating_duration_since(claim.created);
+    if age >= LIFETIME
         || !pingap_core::constant_time_eq(
             ticket.as_bytes(),
-            claim.ticket.simple().to_string().as_bytes(),
+            expected.simple().to_string().as_bytes(),
         )
         || get_host(req).as_deref() != Some(pending.site_id.as_str())
         || get_req_header_value(req, "user-agent")
@@ -183,6 +209,12 @@ fn confirm(
         return None;
     }
     let trust = proxy_trust_for(&site)?;
+    let secure = ctx.conn.tls_version.is_some()
+        || pingap_core::resolve_scheme_with_trust(session, ctx, &trust)
+            == "https";
+    if navigation && !secure {
+        return None;
+    }
     let ip = resolve_client_ip_with_trust(session, &trust)?;
     let forwarded = forwarded_visitor(session, &trust, &ip);
     let engine = claim.engine.upgrade()?;
@@ -197,16 +229,28 @@ fn confirm(
     ) != LimitDecision::Allow
     {
         json_limit(id, LIMIT_WINDOW_SECS as u64, "rate_limited")
+    } else if !navigation
+        && secure
+        && !forwarded
+        && source(session, Some(&trust), false) == Source::HeaderMissing
+        && let Some(offer) =
+            document::offer(req, id, &pending, claim, LIFETIME - age)
+    {
+        tracing::info!(
+            request_id = id,
+            "challenge awaiting original document address"
+        );
+        offer
     } else if !forwarded || ip != pending.client_ip {
         warn!(
             request_id = id,
             source = ?source(session, Some(&trust), forwarded),
+            navigation,
             "challenge address confirmation refused"
         );
         block_page(id, "address confirmation failed")
     } else {
-        let result =
-            engine.finish_pending(&claim.proof, ctx.conn.tls_version.is_some());
+        let result = engine.finish_pending(&claim.proof, secure);
         verify::finish_verification(
             &pending,
             id,
@@ -214,10 +258,14 @@ fn confirm(
             claim.limits,
             engine.cookie_name(),
             result,
-            true,
+            if navigation {
+                verify::Delivery::Document
+            } else {
+                verify::Delivery::Confirmation
+            },
         )
     };
-    crate::waf::emit_challenge_access(
+    crate::waf::emit_verification_access(
         session,
         ctx,
         &pending.site_id,

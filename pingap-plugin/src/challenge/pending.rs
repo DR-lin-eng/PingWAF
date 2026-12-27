@@ -134,7 +134,8 @@ pub(crate) fn store_pending(
     if PENDING_COUNT.load(Relaxed) >= PENDING_CHALLENGE_MAX_ENTRIES {
         return None;
     }
-    let original_url = if original_url.len() > PENDING_CHALLENGE_MAX_URL_BYTES {
+    let truncated = original_url.len() > PENDING_CHALLENGE_MAX_URL_BYTES;
+    let original_url = if truncated {
         "/".to_string()
     } else {
         original_url.to_string()
@@ -152,7 +153,7 @@ pub(crate) fn store_pending(
             ChallengeKind::ProxiedBot | ChallengeKind::CloudflareBot
         )
         .then(OnceLock::new),
-        cloudflare_bot: kind == ChallengeKind::CloudflareBot,
+        cloudflare_bot: kind == ChallengeKind::CloudflareBot && !truncated,
         created_at: now,
         bytes: 0,
     };

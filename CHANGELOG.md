@@ -28,6 +28,7 @@ verbatim for reference and attribution, and is not maintained here.
 
 ### Fixed
 
+- When both Bot JS verification requests lack `CF-Connecting-IP`, confirm the original visitor on one HTTPS document navigation. The short-lived ticket shares the original deadline and cannot grant clearance on its own.
 - Recover a Bot JS check when a trusted Cloudflare peer omits the visitor IP on the verification POST or reports its own address. A single same-origin GET must confirm the original visitor before clearance. The edge logs the reason for the address fallback.
 - Submit each browser proof once, even when a rejection arrives before the countdown ends. A Bot JS page behind a trusted proxy can solve one fresh challenge if the visitor address changes. Both proofs share the original expiry and only one can issue a clearance.
 - Preserve primary names, aliases, proxy trust, forwarding and pause state across rule-only updates.

@@ -51,7 +51,8 @@ use access_log::*;
 pub use access_log::{PENDING_ACCESS_SWEEP_TTL, sweep_stale_access};
 pub(crate) use access_log::{
     amend_pending_access_identity, emit_challenge_access,
-    pending_path_bypasses_challenge, pending_path_bypasses_rate_limit,
+    emit_verification_access, pending_path_bypasses_challenge,
+    pending_path_bypasses_rate_limit,
 };
 use body::*;
 pub(crate) use bots::contains_ignore_case;
@@ -235,6 +236,11 @@ impl Plugin for WafPlugin {
         // Request-phase start, used to stamp `Server-Timing` on responses this
         // plugin generates itself (there is no upstream to time).
         let started = Instant::now();
+        if let Some(response) =
+            crate::challenge::confirm_document(session, ctx)?
+        {
+            return Ok(RequestPluginResult::Respond(response));
+        }
         if crate::challenge::is_confirmation(session) {
             return Ok(RequestPluginResult::Respond(
                 crate::challenge::confirm_address(session, ctx),

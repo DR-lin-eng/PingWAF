@@ -357,7 +357,7 @@ impl ChallengePlugin {
             limits,
             engine.cookie_name(),
             result,
-            false,
+            Delivery::Post,
         );
         if !pending.original_address(&actual_ip) {
             crate::waf::emit_challenge_access(
@@ -372,6 +372,13 @@ impl ChallengePlugin {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Delivery {
+    Post,
+    Confirmation,
+    Document,
+}
+
 /// Both the normal POST and an address confirmation must win the exact
 /// same pending entry before a clearance can leave this process.
 pub(super) fn finish_verification(
@@ -381,7 +388,7 @@ pub(super) fn finish_verification(
     limits: ChallengeLimits,
     cookie_name: &str,
     result: VerifyResult,
-    confirmation: bool,
+    delivery: Delivery,
 ) -> HttpResponse {
     let now = now_secs();
     let guard_key = guard_key(&pending.site_id, actual_ip);
@@ -403,14 +410,22 @@ pub(super) fn finish_verification(
                 &pending.site_id,
                 actual_ip,
                 request_id,
-                if confirmation {
-                    confirm::ENDPOINT
-                } else {
-                    VERIFY_ENDPOINT
+                match delivery {
+                    Delivery::Post => VERIFY_ENDPOINT,
+                    Delivery::Confirmation => confirm::ENDPOINT,
+                    Delivery::Document => &pending.original_url,
                 },
-                if confirmation { "GET" } else { "POST" },
+                if delivery == Delivery::Post {
+                    "POST"
+                } else {
+                    "GET"
+                },
                 DefenseSignal::Solved,
-                200,
+                if delivery == Delivery::Document {
+                    303
+                } else {
+                    200
+                },
             );
             let set_cookie = format!(
                 "{}={}; {}",
@@ -423,6 +438,28 @@ pub(super) fn finish_verification(
             // "/" (so `//evil.com` cannot become a protocol-relative
             // open redirect either).
             let target = safe_redirect_target(&pending.original_url);
+            if delivery == Delivery::Document {
+                let (Ok(location), Ok(cookie)) = (
+                    HeaderValue::from_str(target),
+                    HeaderValue::from_str(&set_cookie),
+                ) else {
+                    return block_page(
+                        request_id,
+                        "address confirmation failed",
+                    );
+                };
+                // Only a document navigation may follow this redirect. Its
+                // next GET goes through the full site policy and origin path.
+                return HttpResponse::builder(StatusCode::SEE_OTHER)
+                    .header((header::SET_COOKIE, cookie))
+                    .header((header::LOCATION, location))
+                    .header((
+                        header::REFERRER_POLICY,
+                        HeaderValue::from_static("no-referrer"),
+                    ))
+                    .no_store()
+                    .finish();
+            }
             // Return the redirect in the body instead of a 303. XHR follows
             // a 303 to the original URL; when that URL redirects to an
             // external auth portal the browser reports a CORS failure and

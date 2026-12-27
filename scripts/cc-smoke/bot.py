@@ -4,6 +4,17 @@ from pathlib import Path
 from fixture import DOMAIN, Origin, eventually, request, server, start_origin, wait_for_database
 
 
+class BotOrigin(Origin):
+    def do_GET(self):
+        if self.path != "/probe-cookie":
+            return self.serve()
+        body = self.headers.get("Cookie", "").encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
 def configure(client):
     # Two distinct loopback peers stand in for CDN edge nodes. Only the
     # site IP group grants header trust. There is no IP access whitelist.
@@ -20,6 +31,9 @@ def configure(client):
     headers = {"Host": DOMAIN, "Accept": "text/html", "User-Agent": "Mozilla/5.0 Chrome/120",
                "CF-Connecting-IP": "2001:db8::1"}
     eventually(lambda: request(18080, "/", headers=headers, source=10)[0] == 503)
+    # The startup probe may have reached / before the policy was active.
+    with Origin.lock:
+        Origin.hits.clear()
 
 
 def audit(client):
@@ -59,10 +73,32 @@ def audit(client):
     assert not Origin.hits[confirm]
     print("OK correlated HTTP/2 GET 503, POST 403 and GET 200, no tickets logged or sent to origin")
 
+    def navigations():
+        rows = client.api(f"/logs/access?site_id={site}&status_code=303")["items"]
+        return rows if len(rows) >= 2 else None
+    for row in eventually(navigations):
+        request_id = row["request_id"]
+        events = client.api(f"/logs/security?site_id={site}&request_id={request_id}")["items"]
+        assert [(e["rule_id"], e["client_ip"]) for e in events] == [("bot_js", "192.0.2.52")]
+        records = client.api(f"/logs/access?site_id={site}&request_id={request_id}")["items"]
+        sequence = {(r["method"], r["status_code"], r["client_ip"]) for r in records}
+        assert ("GET", 503, "192.0.2.52") in sequence
+        assert ("POST", 403, "127.0.0.11") in sequence
+        assert ("GET", 202, "127.0.0.11") in sequence
+        assert ("GET", 303, "192.0.2.52") in sequence
+        for item in records:
+            if item["status_code"] == 503:
+                continue
+            entry = client.api("/logs/access/" + str(item["id"]))
+            for key in ("request_body", "response_body", "request_headers", "response_headers", "query_string"):
+                assert not entry.get(key), key
+    assert Origin.hits["/"] == Origin.hits["/inbox"] == 1, Origin.hits
+    print("OK the security event and confirmation use the same visitor, only the cleared request reached origin")
+
 
 if __name__ == "__main__":
     wait_for_database()
-    origin = start_origin()
+    origin = start_origin(BotOrigin)
     try:
         with server("candidate", first=True) as console:
             console.update("/ssl-settings", dict(http1_enabled=True, http2_enabled=True))

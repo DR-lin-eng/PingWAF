@@ -38,6 +38,11 @@ cookie to visitors that solve it.
    the address or reported its own, the page may instead get a 30-second ticket.
    The WAF handles `GET /_pingwaf/challenge/confirm` locally. The ticket goes
    in a header and requires the original trusted visitor IP, host and User-Agent.
+   When this GET also lacks the visitor header, supported HTTPS clients can
+   receive a 202 with a short-lived `__Host-pingwaf-confirm` cookie. They make
+   one navigation to the original path and query within the same deadline.
+   The edge checks the original address again before sending a 303 with
+   clearance. All subsequent requests pass through the normal WAF chain.
    Duplicate or malformed visitor headers are rejected.
 2. **Clearance cookie** — if the request carries a valid, unexpired clearance
    cookie issued for the same site and at a sufficient challenge level, the

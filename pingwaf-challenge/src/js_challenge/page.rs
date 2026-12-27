@@ -387,12 +387,28 @@ h1{{font-size:20px;font-weight:600;margin-bottom:12px;color:var(--text)}}
     fetch('/_pingwaf/challenge/confirm', {{
       method: 'GET', mode: 'same-origin', credentials: 'same-origin',
       cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
-      headers: {{ 'X-PingWAF-Confirm': ticket + '.' + CONFIG.requestId }}
+      headers: {{ 'X-PingWAF-Confirm': ticket + '.' + CONFIG.requestId,
+                  'X-PingWAF-Document': '1' }}
     }}).then(function(response) {{
+      if (response.status === 202) {{
+        return response.json().then(function(result) {{
+          if (!result || result.action !== 'confirm_document' ||
+              result.request_id !== CONFIG.requestId) throw new Error();
+          // Only a document GET may carry the trusted address. The server
+          // set a short-lived HttpOnly ticket. Never resubmit the proof,
+          // navigate to a supplied URL or loop if cookies are blocked.
+          var key = 'pingwaf.documentConfirmation';
+          if (Number(window.sessionStorage.getItem(key)) > Date.now()) throw new Error();
+          window.sessionStorage.setItem(key, String(Date.now() + 30000));
+          // Navigate with GET even when another edge originally delivered
+          // this document in response to a form submission.
+          window.location.replace(window.location.href.split('#')[0]);
+        }});
+      }}
       if (response.status !== 200) throw new Error();
-      return response.json();
-    }}).then(function(result) {{
-      if (!finishVerification(result)) throw new Error();
+      return response.json().then(function(result) {{
+        if (!finishVerification(result)) throw new Error();
+      }});
     }}).catch(function() {{
       elements.title.textContent = 'Verification Failed';
       showStatus('Could not confirm your connection. Please refresh or share the Ray ID with the site administrator.', 'error');

@@ -42,10 +42,21 @@ async function visit(visitor, submit, source = 10, transport = {}) {
   assert.equal(page.headers['x-pingwaf-mitigated'], 'challenge')
   const elements = {}
   const queue = []
-  const location = {}
+  let reloads = 0
+  const documentUrl = 'https://' + host + (transport.path ?? path)
+  const location = {
+    get href() { return documentUrl },
+    set href(value) { this.target = value },
+    replace(value) { assert.equal(value, documentUrl); reloads++ },
+  }
+  const state = transport.state ?? new Map()
+  const sessionStorage = {
+    getItem: key => state.get(key) ?? null,
+    setItem: (key, value) => state.set(key, value),
+  }
   let confirmation
   const context = vm.createContext({
-    window: { location }, navigator: { userAgent: ua, hardwareConcurrency: 4, language: 'en' },
+    window: { location, sessionStorage }, navigator: { userAgent: ua, hardwareConcurrency: 4, language: 'en' },
     screen: { width: 1280, height: 800 },
     document: {
       readyState: 'complete',
@@ -61,7 +72,7 @@ async function visit(visitor, submit, source = 10, transport = {}) {
       assert.equal(options.method, 'GET')
       assert.equal(url, '/_pingwaf/challenge/confirm')
       confirmation = transport.confirm(url, options.headers)
-      return confirmation.then(res => ({ status: res.status, json: () => JSON.parse(res.data) }))
+      return confirmation.then(res => ({ status: res.status, json: async () => JSON.parse(res.data) }))
     },
     XMLHttpRequest: class {
       open(method, url) { assert.equal(method, 'POST'); assert.equal(url, verify) }
@@ -88,7 +99,7 @@ async function visit(visitor, submit, source = 10, transport = {}) {
       await new Promise(resolve => setImmediate(resolve))
     }
   }
-  return { target: location.href, status: elements.status.textContent }
+  return { target: location.target, status: elements.status.textContent, reloads }
 }
 
 function rejected(res) {
@@ -176,7 +187,9 @@ try {
         confirmed++
         assert.equal(headers['X-PingWAF-Confirm'], ticket)
         if (source === 'unconfirmed') {
-          const denied = await exchangeH2(url, { ...headers, 'x-forwarded-for': ip })
+          const denied = await exchangeH2(url, {
+            'x-pingwaf-confirm': ticket, 'x-forwarded-for': ip,
+          })
           rejected(denied)
           return denied
         }
@@ -207,6 +220,80 @@ try {
     }
   }
   console.log('OK HTTP/2 trusted IPv4 → CDN peer → original IPv4, single-use confirmation and fail-closed checks')
+
+  // A CDN only includes the visitor header on top-level navigations.
+  // Both internal fetches see the peer, just as in the production trace.
+  const documentHeaders = { ...forwarded, 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' }
+  const peerHeaders = { 'x-forwarded-for': ip, 'x-real-ip': ip, 'sec-fetch-mode': 'cors' }
+  async function documentTicket(target, state = new Map()) {
+    let temporary
+    let posted = 0
+    const result = await visit(ip, async body => {
+      posted++
+      const res = await exchangeH2(verify, peerHeaders, body)
+      rejected(res)
+      assert.equal(JSON.parse(res.data).error, 'confirm_client_address')
+      return res
+    }, 10, {
+      page: await exchangeH2(target, documentHeaders),
+      path: target,
+      state,
+      async confirm(url, headers) {
+        assert.equal(headers['X-PingWAF-Document'], '1')
+        const res = await exchangeH2(url, { ...headers, ...peerHeaders })
+        assert.equal(res.status, 202)
+        assert.match(res.headers['cache-control'], /no-store/)
+        assert.equal(JSON.parse(res.data).action, 'confirm_document')
+        const cookies = res.headers['set-cookie']
+        assert.equal(cookies.length, 1)
+        assert.match(cookies[0], /^__Host-pingwaf-confirm=[a-f0-9]{32}\.[a-f0-9]+; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=[1-9]\d?$/)
+        temporary = cookies[0].split(';')[0]
+        assert.ok(!res.data.includes(temporary.split('=')[1]))
+        rejected(await exchangeH2(url, { ...headers, ...peerHeaders }))
+        return res
+      },
+    })
+    assert.equal(posted, 1)
+    assert.equal(result.target, undefined)
+    return { temporary, ...result }
+  }
+  for (const target of ['/', '/inbox?folder=unread&tab=3']) {
+    const { temporary, reloads } = await documentTicket(target)
+    assert.equal(reloads, 1)
+    const resume = { ...documentHeaders, cookie: ['site=demo', temporary, 'lang=en'] }
+    const wrongPath = await exchangeH2('/elsewhere', resume)
+    assert.equal(wrongPath.status, 503)
+    assert.equal(wrongPath.headers['set-cookie'], undefined)
+    assert.equal((await exchangeH2(target + (target.includes('?') ? '&' : '?') + 'other=1', resume)).status, 503)
+    assert.equal((await exchangeH2(target, { ...resume, 'user-agent': ua + ' Different' })).status, 503)
+    const invalid = await exchangeH2(target, { ...resume, cookie: [temporary, temporary] })
+    assert.equal(invalid.status, 503)
+    const sub = await exchangeH2('/probe-cookie', { ...resume, 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty' })
+    assert.equal(sub.data, 'site=demo; lang=en')
+    const result = await exchangeH2(target, resume)
+    assert.equal(result.status, 303)
+    assert.equal(result.headers.location, target)
+    assert.match(result.headers['cache-control'], /no-store/)
+    const cookies = result.headers['set-cookie']
+    assert.equal(cookies.length, 2)
+    assert.match(cookies[0], /^__pingwaf_clearance=/)
+    assert.match(cookies[1], /^__Host-pingwaf-confirm=; .*Max-Age=0$/)
+    assert.equal((await exchangeH2(target, { ...documentHeaders, cookie: cookies[0].split(';')[0] })).data, 'from-test-origin')
+    const replay = await exchangeH2(target, resume)
+    assert.equal(replay.status, 503)
+    assert.equal(replay.headers['set-cookie'], undefined)
+  }
+  for (const extra of [{}, { 'cf-connecting-ip': '192.0.2.87' }, { 'cf-connecting-ip': [ip, ip] }]) {
+    const { temporary } = await documentTicket(path)
+    const denied = await exchangeH2(path, { ...extra, cookie: temporary, 'x-forwarded-for': ip })
+    assert.equal(denied.status, 403)
+    assert.equal(denied.headers['set-cookie'].length, 1)
+    assert.match(denied.headers['set-cookie'][0], /Max-Age=0/)
+  }
+  const state = new Map()
+  assert.equal((await documentTicket(path, state)).reloads, 1)
+  assert.equal((await documentTicket(path, state)).reloads, 0)
+  console.log('OK both verification requests lack the visitor header, only the original navigation clears, no reload loop')
 } finally {
   h2.destroy()
 }

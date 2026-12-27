@@ -582,6 +582,32 @@ pub(crate) fn emit_challenge_access(
     client_ip: &str,
     response: &HttpResponse,
 ) {
+    let req = session.req_header();
+    let verify =
+        req.uri.path() == VERIFY_ENDPOINT && req.method == http::Method::POST;
+    emit_challenge_record(session, ctx, site_id, client_ip, response, verify);
+}
+
+/// Confirmation can take place on the original page. Never capture the
+/// ticket, clearance, redirect query or other headers for this exchange.
+pub(crate) fn emit_verification_access(
+    session: &Session,
+    ctx: &Ctx,
+    site_id: &str,
+    client_ip: &str,
+    response: &HttpResponse,
+) {
+    emit_challenge_record(session, ctx, site_id, client_ip, response, true);
+}
+
+fn emit_challenge_record(
+    session: &Session,
+    ctx: &Ctx,
+    site_id: &str,
+    client_ip: &str,
+    response: &HttpResponse,
+    verify: bool,
+) {
     let Some(agent) = PingWafAgent::instance() else {
         return;
     };
@@ -592,9 +618,6 @@ pub(crate) fn emit_challenge_access(
     let Some(rules) = agent.get_rules_for_domain(site_id) else {
         return;
     };
-    let verify = crate::challenge::is_confirmation(session)
-        || (req_header.uri.path() == VERIFY_ENDPOINT
-            && req_header.method == http::Method::POST);
     let country = lookup_country(client_ip).unwrap_or_default();
     if !verify {
         let is_challenge =

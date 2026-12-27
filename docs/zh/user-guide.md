@@ -167,6 +167,8 @@ Bot 检测方法可以独立启用。JS 仅主动验证请求 HTML 的 GET 导�
 
 若站点信任 `CF-Connecting-IP`，有时页面 GET 能识别访客，但验证 POST 只识别到已受信任的回源节点。请求头缺失或值等于直连节点地址时，节点检查原题答案后可以返回带 `confirm_client_address` 的 403。浏览器在 30 秒内发出一次同源 `GET /_pingwaf/challenge/confirm`，使用短期凭据确认原访客。只有经可信代理重新识别到原 IP、主机和 User-Agent 时才发放通行 Cookie。此过程不延长原题有效期。两种恢复方式共用一次机会。
 
+若 `/verify` 和 `/confirm` 都缺少该头，安全事件中的原页面 IP 仍可能正确。HTTPS 下，确认接口可以返回 202，并设置仅供本站使用的短期 HttpOnly Cookie。浏览器在原有 30 秒期限内重新打开一次原页面。节点核对路径、查询串、主机、User-Agent 和可信代理传入的原访客 IP，匹配才会返回 303、清除短期 Cookie 并发放通行 Cookie。后续 GET 仍经过完整站点防护。确认请求的凭据不进入 URL 或源站。
+
 如果仍然失败，检查 **基础 → 流量接入 → 反向代理信任**。节点日志中的 `source` 用于区分未信任直连节点（`UntrustedPeer`）、缺头（`HeaderMissing`）、值为回源地址（`HeaderIsPeer`）、重复头（`HeaderDuplicate`）和非法值（`HeaderInvalid`）。后两种情况需要修正代理配置。若浏览器使用多出口分流，请让原页面和验证接口使用同一出口。验证与确认的访问日志只记录请求 ID、地址、状态等元数据，不保留请求头、响应头或正文。
 
 ### 订阅与数据库
