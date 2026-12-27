@@ -166,7 +166,11 @@ impl ChallengePlugin {
 
         // Resolve the same trusted client address the challenge issuance
         // used, then bind the submission to it and to the live User-Agent.
-        let trust = site_proxy_trust(&pending.site_id);
+        let agent = PingWafAgent::instance();
+        let current = agent
+            .as_ref()
+            .and_then(|a| a.get_rules_for_domain(&pending.site_id));
+        let trust = current.as_deref().and_then(proxy_trust_for);
         if let Some(trust) = &trust
             && let Some(ip) = resolve_client_ip_with_trust(session, trust)
         {
@@ -252,18 +256,16 @@ impl ChallengePlugin {
             });
             // The WAF's normal admission chain doesn't run for the verify
             // endpoint. Never offer work to a newly banned address.
+            let site = agent.and_then(|agent| {
+                let site = current?;
+                (!site.is_paused()
+                    && !agent.is_ip_blocked(&site.site_id, &actual_ip))
+                .then_some(site)
+            });
             let eligible = forwarded
                 && timestamp.is_some()
                 && pending.retry.is_some()
-                && PingWafAgent::instance().is_some_and(|agent| {
-                    agent.get_rules_for_domain(&pending.site_id).is_some_and(
-                        |site| {
-                            !site.is_paused()
-                                && !agent
-                                    .is_ip_blocked(&site.site_id, &actual_ip)
-                        },
-                    )
-                });
+                && site.is_some();
             let retry = pending.address_proof().filter(|proof| {
                 eligible
                     && proof.matches(
@@ -273,14 +275,30 @@ impl ChallengePlugin {
                     )
             });
             let Some(retry) = retry else {
-                let response = if eligible
+                let source =
+                    confirm::source(session, trust.as_ref(), forwarded);
+                let mut confirmation = false;
+                let response = if source.can_confirm()
+                    && timestamp.is_some()
+                    && echoed == Some(pending.nonce.as_str())
+                    && let Some(site) = &site
+                    && let Some(res) = pending.offer_confirmation(
+                        &submission,
+                        &engine,
+                        site,
+                        limits,
+                    ) {
+                    confirmation = true;
+                    res
+                } else if eligible
                     && echoed == Some(pending.nonce.as_str())
                     && let Some(res) = pending.offer_address_retry(
                         &submission,
                         &actual_ip,
                         limits,
                         engine.config().submission_max_age_secs,
-                    ) {
+                    )
+                {
                     res
                 } else {
                     note_verification(&guard_key, limits.adaptive, false, now);
@@ -294,6 +312,9 @@ impl ChallengePlugin {
                     issued_ipv6 = pending.client_ip.contains(':'),
                     submitted_ipv6 = actual_ip.contains(':'),
                     forwarded,
+                    source = ?source,
+                    confirmation,
+                    issued_forwarded_bot = pending.retry.is_some(),
                     retry_available = pending.address_proof().is_some(),
                     "challenge client address changed"
                 );
@@ -329,81 +350,106 @@ impl ChallengePlugin {
             // changed since.
             difficulty,
         );
-        match result {
-            VerifyResult::Success {
-                cookie_value,
-                cookie_attributes,
-            } => {
-                // The nonce is spent and the challenge resolved; drop it only
-                // after the verifier accepted the submission.
-                if !consume_pending(&request_id, &pending) {
-                    return Ok(RequestPluginResult::Respond(block_page(
-                        &request_id,
-                        "challenge expired or unknown, please retry",
-                    )));
-                }
-                note_verification(&guard_key, limits.adaptive, true, now);
-                crate::waf::challenge_signal(
-                    &pending.site_id,
-                    &actual_ip,
-                    &request_id,
-                    VERIFY_ENDPOINT,
-                    "POST",
-                    DefenseSignal::Solved,
-                    200,
-                );
-                let set_cookie = format!(
-                    "{}={}; {}",
-                    self.cookie_name, cookie_value, cookie_attributes
-                );
-                // Redirect instead of echoing the URL into an inline script:
-                // the original URL is client-controlled, and reflecting it
-                // into a `javascript:` string is XSS. Only same-origin
-                // absolute paths are honored; anything else falls back to
-                // "/" (so `//evil.com` cannot become a protocol-relative
-                // open redirect either).
-                let target = safe_redirect_target(&pending.original_url);
-                // Return the redirect in the body instead of a 303. XHR follows
-                // a 303 to the original URL; when that URL redirects to an
-                // external auth portal the browser reports a CORS failure and
-                // the challenge page shows "Verification Failed" even though
-                // the clearance cookie is already set. A 200 keeps the
-                // redirect under this page's control.
-                let body = serde_json::json!({
-                    "ok": true,
-                    "redirect": target,
-                })
-                .to_string();
-                let builder =
-                    HttpResponse::builder(StatusCode::OK).body(body).header((
-                        header::CONTENT_TYPE,
-                        HeaderValue::from_static("application/json"),
-                    ));
-                let mut builder = builder;
-                if let Ok(hv) = HeaderValue::from_str(&set_cookie) {
-                    builder = builder.header((header::SET_COOKIE, hv));
-                }
-                let response = builder.no_store().finish();
-                if !pending.original_address(&actual_ip) {
-                    crate::waf::emit_challenge_access(
-                        session,
-                        ctx,
-                        &pending.site_id,
-                        &actual_ip,
-                        &response,
-                    );
-                }
-                Ok(RequestPluginResult::Respond(response))
-            },
-            VerifyResult::Failed { reason } => {
-                note_verification(&guard_key, limits.adaptive, false, now);
-                failed_attempt(&request_id, &pending, &actual_ip);
-                warn!(request_id = %request_id, reason = %reason, "challenge verification failed");
-                Ok(RequestPluginResult::Respond(block_page(
-                    &request_id,
-                    &reason,
-                )))
-            },
+        let response = finish_verification(
+            &pending,
+            &request_id,
+            &actual_ip,
+            limits,
+            engine.cookie_name(),
+            result,
+            false,
+        );
+        if !pending.original_address(&actual_ip) {
+            crate::waf::emit_challenge_access(
+                session,
+                ctx,
+                &pending.site_id,
+                &actual_ip,
+                &response,
+            );
         }
+        Ok(RequestPluginResult::Respond(response))
+    }
+}
+
+/// Both the normal POST and an address confirmation must win the exact
+/// same pending entry before a clearance can leave this process.
+pub(super) fn finish_verification(
+    pending: &Arc<PendingChallenge>,
+    request_id: &str,
+    actual_ip: &str,
+    limits: ChallengeLimits,
+    cookie_name: &str,
+    result: VerifyResult,
+    confirmation: bool,
+) -> HttpResponse {
+    let now = now_secs();
+    let guard_key = guard_key(&pending.site_id, actual_ip);
+    match result {
+        VerifyResult::Success {
+            cookie_value,
+            cookie_attributes,
+        } => {
+            // The nonce is spent and the challenge resolved; drop it only
+            // after the verifier accepted the submission.
+            if !consume_pending(request_id, pending) {
+                return block_page(
+                    request_id,
+                    "challenge expired or unknown, please retry",
+                );
+            }
+            note_verification(&guard_key, limits.adaptive, true, now);
+            crate::waf::challenge_signal(
+                &pending.site_id,
+                actual_ip,
+                request_id,
+                if confirmation {
+                    confirm::ENDPOINT
+                } else {
+                    VERIFY_ENDPOINT
+                },
+                if confirmation { "GET" } else { "POST" },
+                DefenseSignal::Solved,
+                200,
+            );
+            let set_cookie = format!(
+                "{}={}; {}",
+                cookie_name, cookie_value, cookie_attributes
+            );
+            // Redirect instead of echoing the URL into an inline script:
+            // the original URL is client-controlled, and reflecting it
+            // into a `javascript:` string is XSS. Only same-origin
+            // absolute paths are honored; anything else falls back to
+            // "/" (so `//evil.com` cannot become a protocol-relative
+            // open redirect either).
+            let target = safe_redirect_target(&pending.original_url);
+            // Return the redirect in the body instead of a 303. XHR follows
+            // a 303 to the original URL; when that URL redirects to an
+            // external auth portal the browser reports a CORS failure and
+            // the challenge page shows "Verification Failed" even though
+            // the clearance cookie is already set. A 200 keeps the
+            // redirect under this page's control.
+            let body = serde_json::json!({
+                "ok": true,
+                "redirect": target,
+            })
+            .to_string();
+            let builder =
+                HttpResponse::builder(StatusCode::OK).body(body).header((
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                ));
+            let mut builder = builder;
+            if let Ok(hv) = HeaderValue::from_str(&set_cookie) {
+                builder = builder.header((header::SET_COOKIE, hv));
+            }
+            builder.no_store().finish()
+        },
+        VerifyResult::Failed { reason } => {
+            note_verification(&guard_key, limits.adaptive, false, now);
+            failed_attempt(request_id, pending, actual_ip);
+            warn!(request_id = %request_id, reason = %reason, "challenge verification failed");
+            block_page(request_id, &reason)
+        },
     }
 }

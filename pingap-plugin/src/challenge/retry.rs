@@ -28,6 +28,13 @@ pub(crate) fn forwarded_visitor(
             })
 }
 
+/// A single reservation covers both recovery paths, including races.
+#[derive(Clone)]
+pub(super) enum Recovery {
+    Address(AddressProof),
+    Confirm(confirm::Confirmation),
+}
+
 /// Inline, fixed-size storage counted by the pending map's byte budget.
 #[derive(Clone)]
 pub(super) struct AddressProof {
@@ -39,7 +46,10 @@ pub(super) struct AddressProof {
 
 impl PendingChallenge {
     pub(super) fn address_proof(&self) -> Option<&AddressProof> {
-        self.retry.as_ref()?.get()?.as_ref()
+        match self.retry.as_ref()?.get()?.as_ref()? {
+            Recovery::Address(proof) => Some(proof),
+            Recovery::Confirm(_) => None,
+        }
     }
 
     /// Only the original, server-generated nonce can request a fresh proof.
@@ -125,7 +135,7 @@ impl PendingChallenge {
                     .no_store()
                     .finish(),
             );
-            Some(AddressProof {
+            Some(Recovery::Address(AddressProof {
                 address,
                 nonce,
                 difficulty,
@@ -133,7 +143,7 @@ impl PendingChallenge {
                     submission.fingerprint_json.as_bytes(),
                 )
                 .into(),
-            })
+            }))
         });
         response
     }

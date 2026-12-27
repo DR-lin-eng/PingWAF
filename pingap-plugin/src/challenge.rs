@@ -23,6 +23,8 @@
 //! the [`PENDING_CHALLENGES`] store so a challenge issued by one can be
 //! verified by the other's verify endpoint.
 
+mod confirm;
+pub(crate) use confirm::{confirm_address, is_confirmation};
 mod delivery;
 mod guards;
 pub(crate) use delivery::{is_document, json_limit, waiting_response};
@@ -119,6 +121,8 @@ pub(crate) enum ChallengeKind {
     Js,
     /// A bot_js navigation with an address supplied by a trusted proxy.
     ProxiedBot,
+    /// A proxied Bot navigation using the site's CF-Connecting-IP policy.
+    CloudflareBot,
     Managed,
     Interactive,
 }

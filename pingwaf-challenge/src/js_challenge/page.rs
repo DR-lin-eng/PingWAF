@@ -367,6 +367,38 @@ h1{{font-size:20px;font-weight:600;margin-bottom:12px;color:var(--text)}}
   }}
 
   // Submit the solution to the server
+  function finishVerification(result) {{
+    if (!result || result.ok !== true || typeof result.redirect !== 'string' ||
+        !/^\/(?![\/\\])/.test(result.redirect) || /[\r\n\t]/.test(result.redirect)) return false;
+    updateProgress(100);
+    showStatus('Verification successful! Redirecting…', 'success');
+    elements.title.textContent = 'Verified!';
+    elements.spinnerWrap.style.display = 'none';
+    setTimeout(function() {{
+      window.location.href = result.redirect;
+    }}, 500);
+    return true;
+  }}
+
+  // The POST did not identify a visitor. Confirm the original address once.
+  // Neither the ticket nor the browser's proof belongs in a URL.
+  function confirmAddress(ticket) {{
+    showStatus('Confirming your connection…', '');
+    fetch('/_pingwaf/challenge/confirm', {{
+      method: 'GET', mode: 'same-origin', credentials: 'same-origin',
+      cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
+      headers: {{ 'X-PingWAF-Confirm': ticket + '.' + CONFIG.requestId }}
+    }}).then(function(response) {{
+      if (response.status !== 200) throw new Error();
+      return response.json();
+    }}).then(function(result) {{
+      if (!finishVerification(result)) throw new Error();
+    }}).catch(function() {{
+      elements.title.textContent = 'Verification Failed';
+      showStatus('Could not confirm your connection. Please refresh or share the Ray ID with the site administrator.', 'error');
+    }});
+  }}
+
   function submitSolution() {{
     if (submittedNonce === CONFIG.nonce) return;
     if (!solution) {{
@@ -401,15 +433,13 @@ h1{{font-size:20px;font-weight:600;margin-bottom:12px;color:var(--text)}}
       xhr.onreadystatechange = null;
       var result = null;
       try {{ result = JSON.parse(xhr.responseText); }} catch (e) {{}}
-      if (xhr.status === 200 && result && result.ok === true &&
-          typeof result.redirect === 'string' && /^\/(?![\/\\])/.test(result.redirect)) {{
-        updateProgress(100);
-        showStatus('Verification successful! Redirecting…', 'success');
-        elements.title.textContent = 'Verified!';
-        elements.spinnerWrap.style.display = 'none';
-        setTimeout(function() {{
-          window.location.href = result.redirect;
-        }}, 500);
+      if (xhr.status === 200 && finishVerification(result)) return;
+      if (xhr.status === 403 && !retried && result &&
+          result.error === 'confirm_client_address' && result.request_id === CONFIG.requestId &&
+          typeof result.ticket === 'string' && /^[0-9a-f]{{32}}$/.test(result.ticket) &&
+          typeof fetch === 'function') {{
+        retried = true;
+        confirmAddress(result.ticket);
       }} else if (xhr.status === 403 && !retried && result &&
                  result.error === 'client_address_changed' && result.request_id === CONFIG.requestId &&
                  typeof result.nonce === 'string' && /^[0-9a-f]{{32}}$/.test(result.nonce) &&

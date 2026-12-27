@@ -28,6 +28,7 @@ verbatim for reference and attribution, and is not maintained here.
 
 ### Fixed
 
+- Recover a Bot JS check when a trusted Cloudflare peer omits the visitor IP on the verification POST or reports its own address. A single same-origin GET must confirm the original visitor before clearance. The edge logs the reason for the address fallback.
 - Submit each browser proof once, even when a rejection arrives before the countdown ends. A Bot JS page behind a trusted proxy can solve one fresh challenge if the visitor address changes. Both proofs share the original expiry and only one can issue a clearance.
 - Preserve primary names, aliases, proxy trust, forwarding and pause state across rule-only updates.
 - Finish origin timing before response plugins read it, so CC detection receives actual latency. Adapt traffic geography and ASN rankings to the available panel width.

@@ -592,8 +592,9 @@ pub(crate) fn emit_challenge_access(
     let Some(rules) = agent.get_rules_for_domain(site_id) else {
         return;
     };
-    let verify = req_header.uri.path() == VERIFY_ENDPOINT
-        && req_header.method == http::Method::POST;
+    let verify = crate::challenge::is_confirmation(session)
+        || (req_header.uri.path() == VERIFY_ENDPOINT
+            && req_header.method == http::Method::POST);
     let country = lookup_country(client_ip).unwrap_or_default();
     if !verify {
         let is_challenge =

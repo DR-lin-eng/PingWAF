@@ -135,6 +135,8 @@ WAF 引擎（第 7 步）的结论由**模式**决定，站点级与规则级使
 - 拦截/质询结论返回 JS 质询页（`503`）或硬拦截（`403`）；
 - 质询页把工作量证明提交到 `/_pingwaf/challenge/verify`，该端点由质询插件在
   `early_request` 阶段提供；
+- 可信 Cloudflare 回源的 Bot JS 验证若需重新确认原访客，WAF 在早期阶段直接处理
+  `GET /_pingwaf/challenge/confirm`。该请求不进入缓存或源站。
 - 校验通过后访客获得签名的 clearance cookie，之后的请求在过期前跳过质询；
 - 难度、放行时长与质询级别是站点级设置（站点 → 安全 → CC 防护）。
 

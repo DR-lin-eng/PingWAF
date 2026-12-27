@@ -124,6 +124,12 @@ pub(crate) fn resolve_cookie_secret(configured: &str) -> String {
 pub(super) fn site_proxy_trust(host: &str) -> Option<ProxyTrust> {
     let agent = PingWafAgent::instance()?;
     let site_rules = agent.get_rules_for_domain(host)?;
+    proxy_trust_for(&site_rules)
+}
+
+pub(super) fn proxy_trust_for(
+    site_rules: &pingwaf_agent::cache::SiteRules,
+) -> Option<ProxyTrust> {
     let trust = &site_rules.proxy_trust;
     trust.enabled.then(|| {
         ProxyTrust::new(

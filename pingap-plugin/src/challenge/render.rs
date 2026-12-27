@@ -130,7 +130,9 @@ pub(crate) fn build_challenge_response(
     let body = challenge_page_template(site_id)
         .and_then(|template| render_challenge_template(&template, &params))
         .unwrap_or_else(|| match kind {
-            ChallengeKind::Js | ChallengeKind::ProxiedBot => {
+            ChallengeKind::Js
+            | ChallengeKind::ProxiedBot
+            | ChallengeKind::CloudflareBot => {
                 generate_js_challenge_html(&params)
             },
             ChallengeKind::Managed => generate_managed_challenge_html(&params),

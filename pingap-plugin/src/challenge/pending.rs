@@ -24,7 +24,8 @@ pub(crate) struct PendingChallenge {
     pub user_agent: String,
     /// A second proof shares this slot, expiry and single-use consumption.
     /// It can never replace the original visitor's binding.
-    pub(super) retry: Option<OnceLock<Option<retry::AddressProof>>>,
+    pub(super) retry: Option<OnceLock<Option<retry::Recovery>>>,
+    pub(super) cloudflare_bot: bool,
     pub created_at: i64,
     /// Approximate heap size, used by the process-wide byte budget.
     pub(super) bytes: usize,
@@ -70,11 +71,19 @@ static PENDING_CHALLENGE_BYTES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 fn pending_bytes(entry: &PendingChallenge) -> usize {
+    // Reserve the deferred proof's three copied strings and 32-byte
+    // fingerprint digest up front. A confirmation never grows the budget.
+    let reserved = if entry.cloudflare_bot {
+        entry.nonce.len() + entry.site_id.len() + 32 + confirm::MAX_ID_LEN
+    } else {
+        0
+    };
     entry.nonce.len()
         + entry.site_id.len()
         + entry.original_url.len()
         + entry.client_ip.len()
         + entry.user_agent.len()
+        + reserved
         + std::mem::size_of::<PendingChallenge>()
 }
 
@@ -138,7 +147,12 @@ pub(crate) fn store_pending(
         difficulty,
         client_ip: client_ip.to_string(),
         user_agent: user_agent.to_string(),
-        retry: (kind == ChallengeKind::ProxiedBot).then(OnceLock::new),
+        retry: matches!(
+            kind,
+            ChallengeKind::ProxiedBot | ChallengeKind::CloudflareBot
+        )
+        .then(OnceLock::new),
+        cloudflare_bot: kind == ChallengeKind::CloudflareBot,
         created_at: now,
         bytes: 0,
     };

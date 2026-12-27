@@ -83,7 +83,11 @@ impl Request<'_> {
                             &site.proxy_trust,
                             &self.data.client_ip,
                         ) {
-                        ChallengeKind::ProxiedBot
+                        if site.proxy_trust.header == "cf-connecting-ip" {
+                            ChallengeKind::CloudflareBot
+                        } else {
+                            ChallengeKind::ProxiedBot
+                        }
                     } else {
                         ChallengeKind::Js
                     };

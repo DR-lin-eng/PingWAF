@@ -32,8 +32,13 @@ cookie to visitors that solve it.
 
 1. **Verify endpoint** — if the path is `/_pingwaf/challenge/verify` and method
    is `POST`, the plugin parses the proof-of-work submission, validates it, and
-   either sets the clearance cookie and returns a redirect to the original URL,
-   or returns a `403` block page.
+   sets the clearance cookie on success, and returns the original path in JSON.
+   A `403` never grants clearance. A proxied Bot JS page may receive one fresh
+   challenge for a changed visitor IP. If a trusted Cloudflare peer omitted
+   the address or reported its own, the page may instead get a 30-second ticket.
+   The WAF handles `GET /_pingwaf/challenge/confirm` locally. The ticket goes
+   in a header and requires the original trusted visitor IP, host and User-Agent.
+   Duplicate or malformed visitor headers are rejected.
 2. **Clearance cookie** — if the request carries a valid, unexpired clearance
    cookie issued for the same site and at a sufficient challenge level, the
    request passes immediately without further checks. A cookie issued by

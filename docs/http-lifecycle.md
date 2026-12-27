@@ -190,6 +190,8 @@ Two cross-cutting behaviours are worth remembering:
   block (`403`);
 - the page posts its proof-of-work solution to `/_pingwaf/challenge/verify`,
   which the challenge plugin serves at the `early_request` phase;
+- for Bot JS behind a trusted Cloudflare proxy, the WAF handles any follow-up
+  `GET /_pingwaf/challenge/confirm` locally before cache or origin access.
 - on success the visitor receives a signed clearance cookie, so later requests
   skip the challenge until it expires;
 - difficulty, clearance lifetime and challenge level are per-site settings

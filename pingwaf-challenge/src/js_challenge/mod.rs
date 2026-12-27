@@ -271,14 +271,50 @@ impl ChallengeEngine {
         require_signed_nonce: bool,
         difficulty: u32,
     ) -> VerifyResult {
+        match self.check_solution(submission, require_signed_nonce, difficulty)
+        {
+            Ok(fingerprint_hash) => self.issue_verified(
+                &submission.challenge_nonce,
+                &submission.request_id,
+                &submission.site_id,
+                &fingerprint_hash,
+                secure,
+            ),
+            Err(reason) => VerifyResult::Failed { reason },
+        }
+    }
+
+    /// Check a server-held pending challenge without consuming the nonce
+    /// or issuing a cookie. The edge must still confirm the visitor address.
+    pub fn check_pending(
+        &self,
+        submission: &ChallengeSubmission,
+        difficulty: u32,
+    ) -> Result<CheckedProof, String> {
+        let fingerprint_hash =
+            self.check_solution(submission, false, difficulty)?;
+        Ok(CheckedProof {
+            nonce: submission.challenge_nonce.clone(),
+            request_id: submission.request_id.clone(),
+            site_id: submission.site_id.clone(),
+            timestamp: submission.timestamp,
+            fingerprint_hash,
+            integrity_checked: self.config.browser_integrity_check,
+        })
+    }
+
+    fn check_solution(
+        &self,
+        submission: &ChallengeSubmission,
+        require_signed_nonce: bool,
+        difficulty: u32,
+    ) -> Result<String, String> {
         // 1. Verify timestamp (prevent replay)
         if !verify_timestamp(
             submission.timestamp,
             self.config.submission_max_age_secs,
         ) {
-            return VerifyResult::Failed {
-                reason: "submission expired or timestamp invalid".to_string(),
-            };
+            return Err("submission expired or timestamp invalid".into());
         }
 
         // 2. The nonce must be one this engine issued and has not expired:
@@ -291,9 +327,7 @@ impl ChallengeEngine {
                 self.config.submission_max_age_secs,
             )
         {
-            return VerifyResult::Failed {
-                reason: "challenge nonce is invalid or expired".to_string(),
-            };
+            return Err("challenge nonce is invalid or expired".into());
         }
         // 3. Verify proof-of-work before spending the nonce. A failed proof
         // must be retryable with the same challenge; burning the nonce here
@@ -303,9 +337,7 @@ impl ChallengeEngine {
             &submission.solution,
             difficulty,
         ) {
-            return VerifyResult::Failed {
-                reason: "proof-of-work verification failed".to_string(),
-            };
+            return Err("proof-of-work verification failed".into());
         }
 
         // 4. Parse and check browser fingerprint
@@ -313,9 +345,7 @@ impl ChallengeEngine {
             match BrowserFingerprint::from_json(&submission.fingerprint_json) {
                 Ok(fp) => fp,
                 Err(e) => {
-                    return VerifyResult::Failed {
-                        reason: format!("invalid fingerprint data: {e}"),
-                    };
+                    return Err(format!("invalid fingerprint data: {e}"));
                 },
             };
 
@@ -338,20 +368,55 @@ impl ChallengeEngine {
                         reason = %reason,
                         "browser integrity check failed"
                     );
-                    return VerifyResult::Failed {
-                        reason: format!(
-                            "browser integrity check failed: {reason}"
-                        ),
-                    };
+                    return Err(format!(
+                        "browser integrity check failed: {reason}"
+                    ));
                 },
             }
         }
 
+        Ok(fingerprint.hash())
+    }
+
+    /// Complete a checked proof only after the edge has established the
+    /// address binding. A deferred proof cannot outlive its original window.
+    pub fn finish_pending(
+        &self,
+        proof: &CheckedProof,
+        secure: bool,
+    ) -> VerifyResult {
+        if !verify_timestamp(
+            proof.timestamp,
+            self.config.submission_max_age_secs,
+        ) || (self.config.browser_integrity_check
+            && !proof.integrity_checked)
+        {
+            return VerifyResult::Failed {
+                reason: "challenge expired or policy changed".into(),
+            };
+        }
+        self.issue_verified(
+            &proof.nonce,
+            &proof.request_id,
+            &proof.site_id,
+            &proof.fingerprint_hash,
+            secure,
+        )
+    }
+
+    fn issue_verified(
+        &self,
+        nonce: &str,
+        request_id: &str,
+        site_id: &str,
+        fingerprint_hash: &str,
+        secure: bool,
+    ) -> VerifyResult {
         // 5. A nonce is single-use: replaying a solved pair must not mint a
         // second clearance cookie. Consume it only after every other check
         // passed, so a retry can use the same challenge.
         if !consume_nonce(
-            &submission.challenge_nonce,
+            nonce,
             Duration::from_secs(
                 self.config.submission_max_age_secs.max(1) as u64
             ),
@@ -362,18 +427,17 @@ impl ChallengeEngine {
         }
 
         // 6. Issue clearance cookie
-        let fp_hash = fingerprint.hash();
         let (cookie_value, payload) =
             self.cookie_manager.issue_clearance_with_payload(
                 self.config.default_level,
-                &submission.site_id,
-                &fp_hash,
+                site_id,
+                fingerprint_hash,
             );
         let cookie_attributes =
             self.cookie_manager.cookie_attributes(&payload, secure);
 
         tracing::info!(
-            request_id = %submission.request_id,
+            request_id = %request_id,
             level = ?self.config.default_level,
             "challenge passed, clearance issued"
         );
@@ -560,6 +624,18 @@ pub struct ChallengeSubmission {
     pub timestamp: i64,
     /// Site ID for the clearance cookie
     pub site_id: String,
+}
+
+/// Opaque evidence of a verified submission. No raw fingerprint or answer
+/// survives the POST. No clearance exists until finish_pending succeeds.
+#[derive(Clone)]
+pub struct CheckedProof {
+    nonce: String,
+    request_id: String,
+    site_id: String,
+    timestamp: i64,
+    fingerprint_hash: String,
+    integrity_checked: bool,
 }
 
 /// Result of verifying a challenge submission

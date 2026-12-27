@@ -235,6 +235,11 @@ impl Plugin for WafPlugin {
         // Request-phase start, used to stamp `Server-Timing` on responses this
         // plugin generates itself (there is no upstream to time).
         let started = Instant::now();
+        if crate::challenge::is_confirmation(session) {
+            return Ok(RequestPluginResult::Respond(
+                crate::challenge::confirm_address(session, ctx),
+            ));
+        }
         // ACME http-01 validation requests are answered by the proxy before
         // the plugin chain runs; skip them here too, as a second line of
         // defense: no rule evaluation, no challenge, no block page — a CA

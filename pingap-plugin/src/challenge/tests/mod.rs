@@ -204,5 +204,5 @@ pub(crate) fn site_challenge_config(
 }
 
 mod decision;
-mod pages;
+pub(super) mod pages;
 mod verification;

@@ -36,13 +36,14 @@ function exchange(peer, visitor, url, body, extra = {}) {
 
 // Keep the actual fingerprint, proof, submission and redirect scripts. Only
 // the browser's DOM, timers and HTTP transport are supplied by this fixture.
-async function visit(visitor, submit, source = 10) {
-  const page = await exchange(source, visitor, path)
+async function visit(visitor, submit, source = 10, transport = {}) {
+  const page = transport.page ?? await exchange(source, visitor, path)
   assert.equal(page.status, 503)
   assert.equal(page.headers['x-pingwaf-mitigated'], 'challenge')
   const elements = {}
   const queue = []
   const location = {}
+  let confirmation
   const context = vm.createContext({
     window: { location }, navigator: { userAgent: ua, hardwareConcurrency: 4, language: 'en' },
     screen: { width: 1280, height: 800 },
@@ -52,6 +53,16 @@ async function visit(visitor, submit, source = 10) {
       getElementById: id => elements[id] ??= { style: {}, classList: { add() {} } },
     },
     setTimeout: fn => queue.push(fn), setInterval() {}, clearInterval() {},
+    fetch(url, options) {
+      assert.equal(confirmation, undefined, 'only one address confirmation is allowed')
+      assert.equal(options.redirect, 'error')
+      assert.equal(options.mode, 'same-origin')
+      assert.equal(options.cache, 'no-store')
+      assert.equal(options.method, 'GET')
+      assert.equal(url, '/_pingwaf/challenge/confirm')
+      confirmation = transport.confirm(url, options.headers)
+      return confirmation.then(res => ({ status: res.status, json: () => JSON.parse(res.data) }))
+    },
     XMLHttpRequest: class {
       open(method, url) { assert.equal(method, 'POST'); assert.equal(url, verify) }
       setRequestHeader() {}
@@ -72,6 +83,10 @@ async function visit(visitor, submit, source = 10) {
   for (let i = 0; queue.length; i++) {
     assert.ok(i < 50, 'unexpected verification loop')
     await queue.shift()()
+    if (confirmation) {
+      await confirmation
+      await new Promise(resolve => setImmediate(resolve))
+    }
   }
   return { target: location.href, status: elements.status.textContent }
 }
@@ -119,6 +134,79 @@ try {
   assert.equal(posts, 2)
   assert.equal(page.target, path)
   console.log('OK HTTP/1.1 document and two HTTP/2 verification streams')
+
+  const ip = '192.0.2.52'
+  const confirm = '/_pingwaf/challenge/confirm'
+  const forwarded = { 'cf-connecting-ip': ip }
+  async function exchangeH2(url, extra, body) {
+    const stream = h2.request({
+      ':authority': host, ':method': body ? 'POST' : 'GET', ':path': url, 'user-agent': ua,
+      ...(body ? { 'content-type': 'application/json' } : { accept: 'text/html' }),
+      ...extra,
+    })
+    const head = once(stream, 'response')
+    stream.end(body)
+    const [headers] = await head
+    let data = ''
+    for await (const chunk of stream) data += chunk
+    return { status: headers[':status'], headers, data }
+  }
+  for (const source of ['missing', 'peer', 'unconfirmed']) {
+    let posted = 0
+    let confirmed = 0
+    let ticket
+    const navigation = await exchangeH2(path, forwarded)
+    const attempt = await visit(ip, async body => {
+      posted++
+      const fallback = source === 'peer' ? { 'cf-connecting-ip': '127.0.0.11' } : {}
+      // A client-supplied XFF cannot prove the identity the site trusts.
+      fallback['x-forwarded-for'] = ip
+      const res = await exchangeH2(verify, fallback, body)
+      rejected(res)
+      assert.match(res.headers['cache-control'], /no-store/)
+      const offer = JSON.parse(res.data)
+      assert.equal(offer.error, 'confirm_client_address')
+      assert.equal(offer.request_id, JSON.parse(body).request_id)
+      assert.match(offer.ticket, /^[0-9a-f]{32}$/)
+      ticket = offer.ticket + '.' + offer.request_id
+      return res
+    }, 10, {
+      page: navigation,
+      async confirm(url, headers) {
+        confirmed++
+        assert.equal(headers['X-PingWAF-Confirm'], ticket)
+        if (source === 'unconfirmed') {
+          const denied = await exchangeH2(url, { ...headers, 'x-forwarded-for': ip })
+          rejected(denied)
+          return denied
+        }
+        rejected(await exchangeH2(url, { ...forwarded, 'x-pingwaf-confirm': 'invalid' }))
+        rejected(await exchangeH2(url, { ...headers, ...forwarded, 'user-agent': 'Different' }))
+        rejected(await exchangeH2(url, { ...headers, 'cf-connecting-ip': '192.0.2.99' }))
+        rejected(await exchangeH2(url, { ...headers, 'cf-connecting-ip': [ip, ip] }))
+        rejected(await exchange(12, ip, url, undefined, headers))
+        const replies = await Promise.all([1, 2].map(() =>
+          exchangeH2(url, { ...headers, ...forwarded })))
+        assert.deepEqual(replies.map(r => r.status).sort(), [200, 403])
+        assert.equal(replies.filter(r => r.headers['set-cookie']).length, 1)
+        rejected(await exchangeH2(url, { ...headers, ...forwarded }))
+        const success = replies.find(r => r.status === 200)
+        cookie = success.headers['set-cookie'][0].split(';')[0]
+        assert.match(success.headers['cache-control'], /no-store/)
+        return success
+      },
+    })
+    assert.equal(posted, 1)
+    assert.equal(confirmed, 1)
+    if (source === 'unconfirmed') {
+      assert.equal(attempt.target, undefined)
+      assert.match(attempt.status, /Could not confirm/)
+    } else {
+      assert.equal(attempt.target, path)
+      assert.equal((await exchangeH2(path, { ...forwarded, cookie })).data, 'from-test-origin')
+    }
+  }
+  console.log('OK HTTP/2 trusted IPv4 → CDN peer → original IPv4, single-use confirmation and fail-closed checks')
 } finally {
   h2.destroy()
 }

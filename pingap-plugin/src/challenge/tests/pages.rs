@@ -9,12 +9,13 @@ fn pending_for_context() -> PendingChallenge {
         client_ip: "203.0.113.10".to_string(),
         user_agent: "TestBrowser/1.0".to_string(),
         retry: None,
+        cloudflare_bot: false,
         created_at: now_secs(),
         bytes: 0,
     }
 }
 
-fn fingerprint_json(user_agent: &str) -> String {
+pub(in crate::challenge) fn fingerprint_json(user_agent: &str) -> String {
     serde_json::json!({
         "user_agent": user_agent,
         "screen_width": 1920,

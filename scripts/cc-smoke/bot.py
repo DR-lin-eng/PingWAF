@@ -1,7 +1,7 @@
 """Bot JS behind a trusted CDN. Run with PINGWAF_SMOKE_SUITE=bot."""
 from pathlib import Path
 
-from fixture import DOMAIN, eventually, request, server, start_origin, wait_for_database
+from fixture import DOMAIN, Origin, eventually, request, server, start_origin, wait_for_database
 
 
 def configure(client):
@@ -38,6 +38,26 @@ def audit(client):
         for key in ("request_body", "response_body", "request_headers", "response_headers"):
             assert not entry.get(key), key
     print("OK correlated verify 403 and 200, no stored headers or bodies")
+
+    confirm = "/_pingwaf/challenge/confirm"
+    def confirmed():
+        rows = client.api(f"/logs/access?site_id={site}&path={confirm}&status_code=200")["items"]
+        return rows if len(rows) >= 2 else None
+
+    for row in eventually(confirmed):
+        related = client.api(f"/logs/access?site_id={site}&request_id={row['request_id']}")["items"]
+        sequence = {(r["method"], r["status_code"], r["client_ip"], r["protocol"]) for r in related}
+        assert ("GET", 503, "192.0.2.52", "HTTP/2.0") in sequence
+        assert ("POST", 403, "127.0.0.11", "HTTP/2.0") in sequence
+        assert ("GET", 200, "192.0.2.52", "HTTP/2.0") in sequence
+        for item in related:
+            if item["path"] not in (confirm, "/_pingwaf/challenge/verify"):
+                continue
+            entry = client.api("/logs/access/" + str(item["id"]))
+            for key in ("request_body", "response_body", "request_headers", "response_headers", "query_string"):
+                assert not entry.get(key), key
+    assert not Origin.hits[confirm]
+    print("OK correlated HTTP/2 GET 503, POST 403 and GET 200, no tickets logged or sent to origin")
 
 
 if __name__ == "__main__":
